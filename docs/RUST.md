@@ -2,9 +2,10 @@
 
 The Rust workspace and desktop are the application under development. The
 PowerShell and Bash implementation stays as the behavior reference until the
-archive trigger in [architecture](architecture.md#legacy-reference-and-archive-trigger)
-is met. A local
-macOS build makes no installer, signing, or operational Windows recovery claim.
+archive trigger in
+[architecture](architecture.md#legacy-reference-and-archive-trigger) is met. A
+local macOS build makes no installer, signing, or operational Windows recovery
+claim.
 
 ## Local CLI
 
@@ -98,8 +99,10 @@ AS4/AS6 additionally send hop addresses to Team Cymru DNS for ASN data. A PTR
 failure leaves `enrichment_complete` false but does not mark a non-AS trace as
 failed. MPLS4/MPLS6 and AS4/AS6 probe with ICMP, like ICMP4/ICMP6; they differ in
 the MPLS label stacks and ASN data they report. The MTU1400 round is skipped for
-TCP traces, because SYN probes have a fixed size, and the plan warns about it. Diagnostic text is native output, not an
-imitation of Windows commands or a byte-identical MTR copy.
+TCP traces, because SYN probes have a fixed size, and the plan warns about it.
+
+Diagnostic text is native output, not an imitation of Windows commands or a
+byte-identical MTR copy.
 
 Sampling cadence works like this:
 
@@ -129,8 +132,7 @@ Work cancelled before a packet is sent does not increase sent counts.
 Each Rust execution writes a UUID-named directory under `logs` by default.
 `runs list` shows the newest run first, ordered by each run's start timestamp, and
 lists interrupted runs that have measurement records but no summary as
-`Incomplete`.
-Measurements are atomically published separately, and the summary records planned,
+`Incomplete`. Measurements are atomically published separately, and the summary records planned,
 executed, failed, succeeded, and skipped counts. Records carry a schema version
 and engine provenance. Cancellation preserves completed measurements and a partial
 summary when the filesystem remains writable.
@@ -201,8 +203,7 @@ bug reports.
 phase checks formatting, Clippy, the inline workspace unit tests, CLI and desktop
 builds, and the TypeScript type check; the frontend test suites are private. The
 separate Rust CI workflow configures Windows, Ubuntu 22.04, and both macOS
-architectures. Its configured jobs are not proof that
-remote CI has passed.
+architectures. Its configured jobs are not proof that remote CI has passed.
 
 ## Desktop and authorization
 
