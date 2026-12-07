@@ -9,12 +9,12 @@
     "build": "npm run check && vite build && node scripts/check-production.mjs"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.10.1"
+    "@tauri-apps/api": "^2.13.0"
   },
   "devDependencies": {
+    "@wdio/tauri-plugin": "^1.5.1",
     "typescript": "^5.9.3",
-    "vite": "^7.3.7",
-    "@wdio/tauri-plugin": "^1.0.0"
+    "vite": "^7.3.7"
   },
   "overrides": {
     "serialize-javascript": "7.0.5"
