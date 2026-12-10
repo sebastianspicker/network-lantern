@@ -2190,7 +2190,6 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2",
- "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tokio-util",

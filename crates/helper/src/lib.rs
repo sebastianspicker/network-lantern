@@ -9,9 +9,7 @@ mod server;
 pub use client::HelperClient;
 pub use error::{HelperError, Result};
 pub use platform::{HelperStatus, RegistrationState};
-pub use protocol::{
-    AuthorizedRequest, HelperOperation, OperationResult, ThroughputLimits, reviewed_hash,
-};
+pub use protocol::{AuthorizedRequest, HelperOperation, ThroughputLimits};
 pub use server::HelperServer;
 
 /// Removes the credential for the systemd-scoped Linux helper instance.

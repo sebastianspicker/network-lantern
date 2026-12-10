@@ -19,7 +19,7 @@ export interface Progress {
   report_path: string | null;
 }
 
-export interface Capability {
+interface Capability {
   available: boolean;
   permission?: string;
   reason?: string;
@@ -56,7 +56,7 @@ export interface Inputs {
   appPaths?: string[];
 }
 
-export function requestFor(flow: Flow, input: Inputs): Request {
+function requestFor(flow: Flow, input: Inputs): Request {
   const extra: unknown = JSON.parse(input.advanced || '{}');
   if (!extra || Array.isArray(extra) || typeof extra !== 'object') throw new Error('Additional settings must be a JSON object.');
   const override = extra as Json;
@@ -110,7 +110,7 @@ export function escape(value: unknown): string {
   return String(value ?? '').replace(/[&<>"']/g, c => entities[c]!);
 }
 
-export interface FlowEntry {
+interface FlowEntry {
   id: Flow;
   label: string;
   description: string;
@@ -168,7 +168,7 @@ export function visibleFieldsets(flow: Flow): Record<'path-fields' | 'throughput
   };
 }
 
-export function capabilityId(flow: Flow, engine: string): string {
+function capabilityId(flow: Flow, engine: string): string {
   if (flow === 'throughput') return 'throughput';
   if (flow === 'windows_tuning') return 'tuning';
   return flow === 'path' ? engine : 'path_basic';
@@ -183,7 +183,7 @@ export function capabilityNotice(capability: Capability): string {
   return capability.reason || capability.permission || 'Native runtime ready.';
 }
 
-export interface ControlState {
+interface ControlState {
   native: boolean;
   available: boolean;
   fresh: boolean;
@@ -250,14 +250,14 @@ export function profileDestination(data: Json, selected: Flow): { flow: Flow; en
   return { flow: selected };
 }
 
-export function plannedItems(step: Json): unknown {
+function plannedItems(step: Json): unknown {
   const plan = step.plan as Json | undefined;
   return plan?.total_tests ?? plan?.total_items ?? step.total_items ?? 'See resolved plan';
 }
 
-export type Tone = 'alert' | 'ok' | 'lamp';
+type Tone = 'alert' | 'ok';
 
-export interface PlanFact {
+interface PlanFact {
   label: string;
   value: string;
   tone?: Tone;
@@ -285,12 +285,12 @@ const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filt
 const record = (value: unknown): Json => (value && typeof value === 'object' && !Array.isArray(value) ? value as Json : {});
 const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 
-export function countLabel(count: number, singular: string, plural = `${singular}s`): string {
+function countLabel(count: number, singular: string, plural = `${singular}s`): string {
   return `${count.toLocaleString('en-US')} ${count === 1 ? singular : plural}`;
 }
 
 // Nominal duration as the Rust planner estimates it; rounded for reading, never presented as exact.
-export function formatDuration(seconds: number): string {
+function formatDuration(seconds: number): string {
   if (seconds < 90) return `${Math.max(1, Math.round(seconds))} s`;
   const minutes = Math.round(seconds / 60);
   if (minutes < 60) return `${minutes} min`;
@@ -301,13 +301,13 @@ export function formatDuration(seconds: number): string {
 
 const acronyms: Record<string, string> = { qos: 'QoS', dscp: 'DSCP', udp: 'UDP', tcp: 'TCP', mtu: 'MTU', ttl: 'TTL' };
 
-export function sentenceCase(kind: string): string {
+function sentenceCase(kind: string): string {
   const words = kind.replaceAll('_', ' ').trim().replace(/\b[a-z]+\b/g, word => acronyms[word] ?? word);
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
 // Hosts the plan names for the selected address families; throughput names its server and port.
-export function planTargets(step: Json): string[] {
+function planTargets(step: Json): string[] {
   const plan = record(step.plan);
   const config = record(plan.config);
   if (typeof config.target === 'string' && config.target) {

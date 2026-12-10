@@ -6,8 +6,7 @@ use std::{net::IpAddr, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 pub use lantern_path_io::{
-    HopResult, HopStatistics, ProbeError, RoundParameters, Sample, SampleStatus, Statistics, ping,
-    resolve_target, test_tcp, trace, validate_host,
+    HopResult, HopStatistics, ProbeError, RoundParameters, Sample, SampleStatus, validate_host,
 };
 
 pub const DEFAULT_IPV4_HOSTS: &[&str] = &[
@@ -36,10 +35,6 @@ impl BasicRound {
             Self::Mtu1400Df => "MTU1400_DF",
             Self::Ttl64Timeout5s => "TTL64_Timeout5s",
         }
-    }
-
-    pub fn parameters(self, settings: &BasicSettings) -> RoundParameters {
-        self.trace_parameters(settings)
     }
 
     fn ping_parameters(self, settings: &BasicSettings) -> RoundParameters {
@@ -495,6 +490,7 @@ fn record_stage_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lantern_path_io::Statistics;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},

@@ -103,17 +103,6 @@ $script:NetworkTuningNicKeywordMap = @{
 # Tier 1 (Safe): Zero-risk, no tradeoffs. Power-saving disables.
 $script:NetworkTuningNicKeywordsTier1 = @('*EEE', '*GreenEthernet', '*PowerSavingMode')
 
-# Experimental: TCP-only, WoL/sleep-only, or unproven settings.
-# These have zero proven impact on UDP jitter during active use.
-$script:NetworkTuningNicKeywordsExperimental = @(
-  '*TCPChecksumOffloadIPv4', '*TCPChecksumOffloadIPv6',
-  '*LsoV2IPv4', '*LsoV2IPv6',
-  '*ARPOffload', '*NSOffload',
-  '*WakeOnMagicPacket', '*WakeOnPattern', '*WakeOnLink',
-  '*JumboPacket',
-  '*ReceiveBuffers', '*TransmitBuffers'
-)
-
 # Reverse lookup: keyword -> display name (for logging)
 $script:NetworkTuningNicKeywordReverseMap = @{}
 foreach ($entry in $script:NetworkTuningNicKeywordMap.GetEnumerator()) {

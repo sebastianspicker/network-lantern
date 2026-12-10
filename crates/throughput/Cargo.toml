@@ -17,9 +17,6 @@ rand.workspace = true
 socket2.workspace = true
 log.workspace = true
 
-[dev-dependencies]
-tempfile.workspace = true
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
   "Win32_NetworkManagement_QoS",

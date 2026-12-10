@@ -19,14 +19,6 @@ use std::{
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-pub const DEFAULT_IPV4_HOSTS: &[&str] = &[
-    "cloudflare.com",
-    "google.com",
-    "wikipedia.org",
-    "amazon.com",
-];
-pub const DEFAULT_IPV6_HOSTS: &[&str] = &["cloudflare.com", "google.com", "wikipedia.org"];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TraceType {
     #[serde(rename = "ICMP4")]

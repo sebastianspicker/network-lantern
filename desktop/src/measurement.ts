@@ -7,7 +7,7 @@ import {
 import { options } from './render';
 import { state } from './state';
 
-export function inputs(): Inputs {
+function inputs(): Inputs {
   return {
     host: control('host').value.trim(),
     family: control('family').value,
@@ -36,7 +36,7 @@ export function currentRequest(): Request {
   return workflowRequest(state.flow, inputs(), state.loadedWorkflowEnvelope);
 }
 
-export type Stage = 'configure' | 'planning' | 'ready' | 'error';
+type Stage = 'configure' | 'planning' | 'ready' | 'error';
 
 // Drives the Configure → Review → Run indicator; the status line remains the accessible source.
 export function setStage(stage: Stage) {

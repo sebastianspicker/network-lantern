@@ -1,7 +1,7 @@
 import { $ } from './dom';
 import { errorMessage } from './model';
 
-export type LibraryStatus = 'profiles-status' | 'reports-status';
+type LibraryStatus = 'profiles-status' | 'reports-status';
 
 // Each status line shows only the message of the most recent task that is still current.
 const statusRevisions: Record<LibraryStatus, number> = { 'profiles-status': 0, 'reports-status': 0 };

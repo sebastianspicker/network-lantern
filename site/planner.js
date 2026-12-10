@@ -77,6 +77,5 @@ const LanternPlanner = (() => {
       : (definition.throughput ? 'Use an operator-controlled iperf3 server. The local preview calculates the actual test count, nominal duration, and budget status.' : 'The local preview validates the selected host, protocol, and round. Collect diagnostics only from an authorized host.');
     return { ...definition, guide: docs + definition.guide, errors, steps, context, command: Object.keys(errors).length ? '' : command };
   }
-  return { workflows, defaults, buildPlan };
+  return { defaults, buildPlan };
 })();
-if (typeof module !== 'undefined' && module.exports) module.exports = LanternPlanner;

@@ -69,10 +69,10 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
   text-underline-offset: 3px;
   font-weight: var(--weight-medium);
 }
-.quiet:hover:not(:disabled) { box-shadow: none; background: transparent; border-color: transparent; color: var(--ink); text-decoration-color: currentColor; }
+.quiet:hover:not(:disabled) { box-shadow: none; color: var(--ink); text-decoration-color: currentColor; }
 .compact { min-height: var(--control-height-compact); padding: 0 var(--space-3); font-size: var(--text-sm); }
 .lamp { background: var(--lamp); color: var(--lamp-ink); border-color: var(--lamp-edge); }
-.lamp:hover:not(:disabled) { background: var(--lamp); border-color: var(--lamp-edge); box-shadow: inset 0 -3px 0 var(--lamp-edge); }
+.lamp:hover:not(:disabled) { box-shadow: inset 0 -3px 0 var(--lamp-edge); }
 /* An unlit lamp: the run cannot start until a fresh plan exists. */
 .lamp:disabled { opacity: 1; background: transparent; color: var(--ink-3); border: var(--hairline) dashed var(--field); }
 
@@ -178,7 +178,7 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 }
 .helper-panel { padding: var(--space-3) 0; border-top: var(--hairline) solid var(--rule); border-bottom: var(--hairline) solid var(--rule); }
 .helper-panel > p { margin-top: var(--space-2); line-height: var(--leading-snug); }
-#helper-detail { color: var(--ink); font-size: var(--text-xs); overflow-wrap: anywhere; }
+#helper-detail { color: var(--ink); overflow-wrap: anywhere; }
 .helper-panel .actions { margin-top: var(--space-3); }
 .system-note { margin-top: var(--space-3); color: var(--ink-3); line-height: var(--leading-snug); }
 
@@ -265,9 +265,7 @@ progress {
 }
 progress::-webkit-progress-bar { background: var(--rule); }
 progress::-webkit-progress-value { background: var(--ink-2); }
-progress::-moz-progress-bar { background: var(--ink-2); }
 .run-strip[data-state="running"] progress::-webkit-progress-value { background: var(--lamp-edge); }
-.run-strip[data-state="running"] progress::-moz-progress-bar { background: var(--lamp-edge); }
 .run-actions { display: flex; gap: var(--space-2); }
 .run-log, #run-error { grid-column: 1 / -1; }
 .run-log pre { max-height: 160px; margin: var(--space-2) 0 0; }
@@ -323,7 +321,6 @@ select {
   -webkit-appearance: none;
   cursor: pointer;
 }
-input[type="number"] { -moz-appearance: textfield; }
 input[type="number"]::-webkit-inner-spin-button, input[type="number"]::-webkit-outer-spin-button { margin: 0; -webkit-appearance: none; }
 input::placeholder, textarea::placeholder { color: var(--ink-3); opacity: 1; }
 input:hover:not(:disabled), select:hover:not(:disabled), textarea:hover:not(:disabled) { border-color: var(--ink-2); }
@@ -462,7 +459,6 @@ pre {
 .ledger th { padding: var(--space-2) var(--space-3) var(--space-2) 0; border-bottom: var(--hairline) solid var(--rule-strong); color: var(--ink-3); font-size: var(--text-2xs); font-weight: var(--weight-strong); letter-spacing: var(--tracking-label); text-transform: uppercase; white-space: nowrap; }
 .ledger td { padding: var(--space-2) var(--space-3) var(--space-2) 0; border-bottom: var(--hairline) solid var(--rule); vertical-align: middle; overflow-wrap: anywhere; }
 .ledger tbody tr:hover { background: var(--wash); }
-.ledger .data { font-size: var(--text-sm); }
 .ledger .figure { text-align: right; font-family: var(--font-data); font-variant-numeric: tabular-nums; }
 .ledger .row-action { width: 1%; padding-right: 0; text-align: right; white-space: nowrap; }
 .status { display: inline-flex; align-items: baseline; gap: 6px; color: var(--ink-2); font-weight: var(--weight-strong); }
@@ -513,11 +509,10 @@ pre {
   .controls { padding: var(--space-5) 0 var(--space-2); border-right: 0; }
   .preview { position: static; padding: var(--space-5) 0 var(--space-6); border-top: var(--hairline) solid var(--ink); }
   #start { width: 100%; }
-  .run-strip { position: static; }
   .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .entry { padding-left: 32px; }
   .library-grid { grid-template-columns: minmax(0, 1fr); gap: var(--space-6); }
-  .run-strip { grid-template-columns: auto minmax(0, 1fr); }
+  .run-strip { position: static; grid-template-columns: auto minmax(0, 1fr); }
   .run-strip progress, .run-actions { grid-column: 1 / -1; }
   #delete-profile { margin-left: 0; }
 }

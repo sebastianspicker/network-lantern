@@ -30,7 +30,6 @@
   --text-sm: 13px;
   --text-md: 15px;
   --text-lg: 17px;
-  --text-xl: 21px;
   --text-2xl: 28px;
   --text-3xl: 40px;
   --leading-tight: 1.15;
@@ -53,18 +52,15 @@
   --space-8: 32px;
   --space-10: 40px;
   --space-12: 48px;
-  --space-16: 64px;
 
   /* Shape: ruled, not rounded */
   --radius-control: 2px;
-  --radius-none: 0;
   --hairline: 1px;
   --control-height: 38px;
   --control-height-compact: 32px;
 
   /* Motion */
   --duration-quick: 120ms;
-  --duration-settle: 220ms;
   --duration-breathe: 2400ms;
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
 
@@ -86,7 +82,6 @@
   --alert: #b42318;
   --alert-wash: #fdeceb;
   --ok: #1a6b58;
-  --ok-wash: #e6f2ee;
   --slip: #0d1117;
   --slip-text: #e8eaed;
   --slip-muted: #a7adb5;
@@ -116,7 +111,6 @@
     --alert: #ff8f80;
     --alert-wash: #2c1715;
     --ok: #6cc4a9;
-    --ok-wash: #12241e;
     --slip: #07080a;
     --slip-text: #e8eaed;
     --slip-muted: #9aa1aa;

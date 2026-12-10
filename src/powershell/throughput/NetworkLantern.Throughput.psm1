@@ -48,9 +48,6 @@ foreach ($scriptFile in $publicScripts) {
 Export-ModuleMember -Function @(
   'Measure-NetworkThroughput',
   'Get-NetworkThroughputDefaultParameterSet',
-  'Get-Iperf3ProfileNames',
-  'Get-Iperf3ProfileParameters',
-  'Save-Iperf3Profile',
   'Remove-Iperf3Profile',
   'Compare-Iperf3Runs'
 )

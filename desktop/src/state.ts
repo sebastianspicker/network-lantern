@@ -1,6 +1,6 @@
 import type { Doctor, Flow, Progress, Request } from './model';
 
-export interface AppState {
+interface AppState {
   flow: Flow;
   // Last measurement flow, used as the default destination when saving a configuration.
   previousFlow: Flow;

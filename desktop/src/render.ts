@@ -1,8 +1,8 @@
 import { errorMessage, escape as e, planEntry, type Json, type PlanEntry, type RunsPage } from './model';
 
-export type Attributes = Record<string, string | true>;
+type Attributes = Record<string, string | true>;
 
-export function attributes(attrs: Attributes): string {
+function attributes(attrs: Attributes): string {
   return Object.entries(attrs).map(([name, value]) => (value === true ? name : `${name}="${e(value)}"`)).join(' ');
 }
 
@@ -11,7 +11,7 @@ export function field(id: string, label: string, value = '', type = 'text', attr
   return `<label class="field" for="${e(id)}"><span>${e(label)}</span>${input}</label>`;
 }
 
-export type Option = string | { value: string; label: string };
+type Option = string | { value: string; label: string };
 
 export function options(values: readonly Option[]): string {
   return values

@@ -116,10 +116,6 @@ async fn report_export(path: String, destination: String) -> Result<()> {
     blocking(move || reports::export_file(&PathBuf::from(path), &PathBuf::from(destination))).await
 }
 #[tauri::command]
-async fn helper_status() -> Result<Value> {
-    runtime::helper_operation("status").await
-}
-#[tauri::command]
 async fn helper_register(state: State<'_, AppState>) -> Result<Value> {
     helper_change("register", &state).await
 }
@@ -183,7 +179,6 @@ fn main() {
             report_read,
             report_compare,
             report_export,
-            helper_status,
             helper_register,
             helper_remove
         ])

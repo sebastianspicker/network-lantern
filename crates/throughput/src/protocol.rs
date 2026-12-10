@@ -79,16 +79,12 @@ impl Iperf3Client {
         })
     }
 
-    pub fn from_suite(config: &crate::SuiteConfig) -> Result<Self> {
+    pub fn with_config(config: &crate::SuiteConfig) -> Result<Self> {
         Self::with_limits(
             config.connect_timeout_ms,
             config.control_timeout_ms,
             config.max_control_json_bytes,
         )
-    }
-
-    pub fn with_config(config: &crate::SuiteConfig) -> Result<Self> {
-        Self::from_suite(config)
     }
 
     pub async fn run_test(

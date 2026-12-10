@@ -10,7 +10,7 @@ mod verification;
 
 pub use backup::{
     ArtifactKind, BackupBundle, BackupManifest, BackupManifestComponents, StagedBackup,
-    parse_manifest_bounded, validate_backup_bundle,
+    validate_backup_bundle,
 };
 pub use error::{Result, TuningError};
 pub use plan::plan;

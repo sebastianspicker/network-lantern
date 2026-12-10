@@ -24,10 +24,6 @@ $script:RetryDelayMs                 = 2000
 # enough time for the supported eight-writer burst while keeping contention bounded.
 $script:ExclusiveFileLockTimeoutMs   = 15000
 $script:ExclusiveFileLockRetryDelayMs = 100
-# Threshold defaults: $null means "no threshold check" (disabled).
-$script:DefaultThresholdMinThroughputMbps = $null
-$script:DefaultThresholdMaxLossPct        = $null
-$script:DefaultThresholdMaxJitterMs       = $null
 $script:Iperf3SummaryFileMaxBytes         = 1MB
 $script:Iperf3RunIndexFileMaxBytes        = 1MB
 $script:Iperf3CancellationSignalMaxBytes  = 512

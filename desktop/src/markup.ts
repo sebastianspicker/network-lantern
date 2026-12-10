@@ -38,7 +38,7 @@ const helperPanel = `
 const runStrip = `
   <section id="run-strip" class="run-strip" aria-label="Active measurement" hidden>
     <span class="lamp-indicator" aria-hidden="true"></span>
-    <div class="run-head"><strong id="run-title" role="status"></strong><p id="run-count"></p></div>
+    <div><strong id="run-title" role="status"></strong><p id="run-count"></p></div>
     <progress id="run-progress"></progress>
     <div class="run-actions">
       <button id="cancel" class="danger">Cancel run</button>
@@ -203,7 +203,7 @@ const reportDetail = `
       <button id="rows-next" class="secondary compact">Next measurements</button>
       <span id="rows-page" class="page-label"></span>
     </div>
-    <pre id="report-rows" class="record" tabindex="0"></pre>
+    <pre id="report-rows" tabindex="0"></pre>
     <h3>Compare and export</h3>
     <div class="two">
       ${field('baseline-path', 'Baseline report path')}
@@ -213,7 +213,7 @@ const reportDetail = `
       <button id="compare" class="secondary">Compare with baseline</button>
       <button id="export" class="secondary">Export JSON</button>
     </div>
-    <pre id="comparison" class="record" tabindex="0" hidden></pre>
+    <pre id="comparison" tabindex="0" hidden></pre>
   </section>`;
 
 const reports = `

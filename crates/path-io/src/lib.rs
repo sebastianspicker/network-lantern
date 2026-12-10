@@ -14,7 +14,6 @@ use tokio_util::sync::CancellationToken;
 pub use native::{
     clamp_to_descriptor_limit, measure_hops_scoped, native_access, ping, ping_scoped_with_ttl,
     tcp_trace_probe_scoped, trace, trace_probe_scoped, trace_scoped, udp_trace_probe_scoped,
-    udp_trace_scoped,
 };
 
 /// How a TCP trace emits its probes on this host.
@@ -184,8 +183,6 @@ pub enum ProbeError {
     },
     #[error("operation cancelled")]
     Cancelled,
-    #[error("operation timed out after {0:?}")]
-    TimedOut(Duration),
 }
 
 pub fn validate_host(host: &str) -> Result<(), ProbeError> {

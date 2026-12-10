@@ -89,7 +89,7 @@ git ls-files --stage path/to/entrypoint.sh
 ```
 
 The executable scripts are `apps/path/test-network-path.sh` and
-`scripts/{ci-local,ci-legacy,ci-rust,install-test-deps,prepare-macos-app,run-workflow}.sh`.
+`scripts/{ci-local,ci-legacy,ci-rust,install-test-deps,prepare-macos-app}.sh`.
 
 ## Documentation ownership
 

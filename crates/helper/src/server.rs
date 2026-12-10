@@ -242,12 +242,12 @@ fn probe_error(error: lantern_path_io::ProbeError) -> HelperError {
         ProbeError::InvalidHost(message) | ProbeError::InvalidPlan(message) => {
             HelperError::Validation(message)
         }
-        error @ (ProbeError::Dns { .. }
-        | ProbeError::AddressFamilyUnavailable { .. }
-        | ProbeError::TimedOut(_)) => HelperError::Diagnostic(lantern_contracts::Error::new(
-            ErrorCategory::Connectivity,
-            error.to_string(),
-        )),
+        error @ (ProbeError::Dns { .. } | ProbeError::AddressFamilyUnavailable { .. }) => {
+            HelperError::Diagnostic(lantern_contracts::Error::new(
+                ErrorCategory::Connectivity,
+                error.to_string(),
+            ))
+        }
         error @ ProbeError::Permission { .. } => HelperError::Diagnostic(
             lantern_contracts::Error::new(ErrorCategory::Permission, error.to_string()),
         ),
