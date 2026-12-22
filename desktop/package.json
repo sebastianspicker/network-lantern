@@ -13,7 +13,7 @@
   },
   "devDependencies": {
     "@wdio/tauri-plugin": "^1.5.1",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "vite": "^8.4.1"
   },
   "overrides": {
