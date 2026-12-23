@@ -16,7 +16,7 @@ impl NativeExecution {
         let use_helper = HelperClient::new()
             .status()
             .await
-            .is_ok_and(|status| status.service_reachable && status.authorized);
+            .is_ok_and(|status| crate::application::helper_ready(&status));
         log::info!(
             "helper selection: {}",
             if use_helper {

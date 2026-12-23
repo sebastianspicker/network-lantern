@@ -23,5 +23,5 @@ function Invoke-TracertRaw {
   $sw = Get-ToolIpSwitch -Protocol $Protocol
   $toolArgs = & $ArgBuilder $($sw.Tracert) $HostName
   if ($toolArgs -isnot [System.Array]) { $toolArgs = @($toolArgs) }
-  return Invoke-NativeToolWithTimeout -FilePath 'tracert' -ArgumentList ([string[]]$toolArgs) -TimeoutSec $TimeoutSec
+  return Invoke-NativeToolWithTimeout -FilePath (Get-NativeSystemToolPath -Name TRACERT) -ArgumentList ([string[]]$toolArgs) -TimeoutSec $TimeoutSec
 }

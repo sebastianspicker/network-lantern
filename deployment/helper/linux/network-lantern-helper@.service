@@ -10,7 +10,7 @@ Environment=NETWORK_LANTERN_OWNER_UID=%i
 ExecStart=/usr/libexec/network-lantern-helper
 ExecStopPost=/usr/libexec/network-lantern-helper --cleanup-credentials
 Restart=no
-RuntimeDirectory=network-lantern
+RuntimeDirectory=network-lantern/%i
 RuntimeDirectoryMode=0755
 StateDirectory=network-lantern
 StateDirectoryMode=0755

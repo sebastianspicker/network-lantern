@@ -19,7 +19,8 @@ Clippy, the inline Rust unit tests, and the CLI, helper and desktop builds.
 | Bash | 4+ for the product path CLI | Bash scripts |
 | ShellCheck | Not pinned | Bash static analysis |
 | Git | Not pinned | Prerequisite reporting and contributor checks |
-| Node.js | 22+ | Desktop checks; development only |
+| `make` | Not pinned | Runs ShellCheck in the gate; Git Bash does not include it |
+| Node.js | 22.12+ | Desktop checks; development only |
 | Rust | 1.96.0 via rustup | Pinned Cargo workspace and native desktop builds; a Homebrew or distribution `cargo` earlier on `PATH` ignores `rust-toolchain.toml`, and newer Clippy releases fail the gate, so check that `cargo --version` reports 1.96.0 |
 
 `iperf3`, `mtr`, and `column` are operator dependencies, not requirements for the
@@ -144,10 +145,10 @@ writes the profile, and `-DeleteProfile` changes the selected store.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs automatically for Dependabot-authored pull requests
-targeting `main`, and also supports manual dispatch. The Rust migration workflow
-uses the same policy. Security scans may run on other pull requests, pushes and
-a weekly schedule.
+On every pull request to `main`, the Ubuntu jobs of `.github/workflows/ci.yml` and
+`.github/workflows/rust.yml` run, with read-only rights. The Windows and macOS jobs
+run only for Dependabot's pull requests and on manual dispatch. Security scans also
+run on pushes and weekly.
 
 - `path-lint-test` (displayed as "Path lint and tests") runs
   `scripts/ci-legacy.sh`, the legacy half of the gate, on Ubuntu. The job keeps
@@ -157,8 +158,8 @@ a weekly schedule.
 The workflow pins third-party actions by commit and caches PSScriptAnalyzer
 1.24.0.
 
-`.github/workflows/rust.yml` runs the steps of `scripts/ci-rust.sh` on Ubuntu,
-Windows, and both macOS architectures.
+`.github/workflows/rust.yml` runs the steps of `scripts/ci-rust.sh` on Ubuntu and,
+in a full run, on Windows and both macOS architectures.
 `.github/workflows/pages.yml` publishes `site/` to GitHub Pages only after manual
 dispatch from `main`; pushes and pull requests do not deploy. Neither workflow's configuration proves that remote CI has passed.
 

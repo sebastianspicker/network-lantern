@@ -5,7 +5,7 @@ REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 
 # Same patterns as scripts/Invoke-SecretScan.ps1 (keep the two lists in sync).
 SECRET_PATTERNS=(
-  '-----BEGIN (RSA|DSA|EC|OPENSSH|PGP|ENCRYPTED) PRIVATE KEY-----'
+  '-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----'
   'AKIA[0-9A-Z]{16}'
   'ASIA[0-9A-Z]{16}'
   'ghp_[A-Za-z0-9]{36}'
@@ -16,6 +16,7 @@ SECRET_PATTERNS=(
   'github_pat_[A-Za-z0-9_]{22,}'
   'xox[baprs]-[A-Za-z0-9-]{10,48}'
   'sk-[A-Za-z0-9]{20,}'
+  'sk-(ant|proj)-[A-Za-z0-9_-]{20,}'
   'AIza[A-Za-z0-9_\\-]{35}'
   'eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'
   'npm_[A-Za-z0-9]{36}'
@@ -30,9 +31,10 @@ SECRET_PATTERNS=(
 # Args:
 #   $1 - file path
 # Output/Returns:
-#   Prints the hit count to stdout (never the matched text)
+#   Prints the hit count to stdout (never the matched text); 2 when the file
+#   cannot be read
 secret_hits_in_file() {
-  local file=$1 pattern count total=0
+  local file=$1 pattern count status total=0
   case "$file" in
     */Invoke-SecretScan.ps1 | *.exe | *.dll | *.zip | *.gz | *.tar | *.png | *.jpg | *.gif | *.ico | *.woff | *.woff2 | *.ttf | *.eot | *.pdf)
       echo 0
@@ -41,7 +43,13 @@ secret_hits_in_file() {
   esac
   if [[ -f "$file" ]]; then
     for pattern in "${SECRET_PATTERNS[@]}"; do
-      count=$(grep -aEic -e "$pattern" -- "$file" || true)
+      status=0
+      count=$(grep -aEic -e "$pattern" -- "$file") || status=$?
+      # grep exits 1 for "no match" and 2 for an error.
+      if ((status > 1)); then
+        echo "Secret scan could not read $file" >&2
+        return 2
+      fi
       total=$((total + count))
     done
   fi
@@ -52,20 +60,33 @@ secret_hits_in_file() {
 # Args:
 #   $@ - optional files to scan instead of the Git file list (for testing)
 # Returns:
-#   0 when clean, 1 when potential secrets are found; prints only the count
+#   0 when clean, 1 when potential secrets are found (prints only the count),
+#   2 when the scan is incomplete
 # shellcheck disable=SC2120
 secret_scan_fallback() {
-  local hits=0 file count
+  local hits=0 incomplete=0 file count list
   if (($# > 0)); then
     for file in "$@"; do
-      count=$(secret_hits_in_file "$file")
+      count=$(secret_hits_in_file "$file") || return 2
       hits=$((hits + count))
     done
   else
+    # Through a file, because a process substitution would hide a failing Git.
+    list=$(mktemp "${TMPDIR:-/tmp}/secret-scan.XXXXXX") || return 2
+    if ! git -C "$REPO_ROOT" ls-files -z --cached --others --exclude-standard >"$list"; then
+      rm -f "$list"
+      echo "Secret scan could not list the files with Git" >&2
+      return 2
+    fi
     while IFS= read -r -d '' file; do
-      count=$(secret_hits_in_file "$REPO_ROOT/$file")
+      if ! count=$(secret_hits_in_file "$REPO_ROOT/$file"); then
+        incomplete=1
+        break
+      fi
       hits=$((hits + count))
-    done < <(git -C "$REPO_ROOT" ls-files -z --cached --others --exclude-standard)
+    done <"$list"
+    rm -f "$list"
+    ((incomplete == 0)) || return 2
   fi
   if ((hits > 0)); then
     echo "Potential secrets detected ($hits). Review locally; output suppressed." >&2

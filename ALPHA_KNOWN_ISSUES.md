@@ -21,15 +21,13 @@ without `--dry-run` sends real traffic.
   `traceroute` shows, please report it.
 - **Running with `sudo`.** The tool is designed to work without root on macOS.
   Running it with `sudo` has not been tested. If you do, give the output folder
-  as a full path (for example `--out "$PWD/logs"`). The results then belong to
-  root, so read them with `sudo` too.
+  as a full path and use a separate one (for example `--out "$PWD/logs-sudo"`).
+  It then belongs to root: read the results with `sudo` too, and do not use the
+  same folder for runs without `sudo`.
 - **Linux and Windows.** They compile, but nobody has run them yet.
 
 ## Known problems
 
-- **The last hop of a trace appears twice.** A trace usually lists the
-  destination once more, one hop further, with a single probe. The timings of
-  the real destination hop are correct. Ignore the extra row.
 - **Throughput needs a normal iperf3 server.** Before measuring, the tool checks
   that the server's port is open by connecting and disconnecting once. Start the
   server with `iperf3 -s`. A one-shot server (`iperf3 -s -1`) counts that check
@@ -55,10 +53,11 @@ Open an issue in the GitHub repository with the bug report template, and
 include:
 
 1. The exact command you ran and its exit code.
-2. The output of `network-lantern --version` and `network-lantern doctor --json`.
-3. The same command run again with `-v`, plus the run folder it printed: the
-   files `run.log` and `summary.json`, and the `measurement-*.json` files if the
-   problem is in the results.
+2. The output of `./target/release/network-lantern --version` and
+   `./target/release/network-lantern doctor --json`.
+3. The same command run again with `-v`, plus the run folder it printed
+   (`Results: ...`): the files `run.log` and `summary.json`, and the
+   `measurement-*.json` files if the problem is in the results.
 4. Your macOS version and whether you ran the command with `sudo`.
 
 These files contain the addresses of your network and the hosts you tested.

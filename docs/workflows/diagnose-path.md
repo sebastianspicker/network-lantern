@@ -107,7 +107,7 @@ Linux grant `sudo setcap cap_net_raw+ep "$(command -v mtr-packet)"`. Without
 this the tool prints one `ERROR:` hint, records the `mtr` message as `_error`
 in the failure record, and stops after the first host. Each `mtr` command requests 300 report
 cycles, and commands run one at a time with a 360-second timeout. Set
-`MTR_TIMEOUT_SECONDS` to a different positive integer to change the timeout.
+`MTR_TIMEOUT_SECONDS` to a value from 1 to 86400 to change the timeout.
 
 While a command runs, the tool polls with 0.5-second sleeps, so completion and
 signal response can take up to about 0.5 seconds plus scheduling delay. Timeout

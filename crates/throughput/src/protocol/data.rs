@@ -19,6 +19,20 @@ fn next_deadline(deadline: Instant, interval: Duration, now: Instant) -> Instant
     }
 }
 
+/// Whether a datagram was not sent only because the interface queue is full.
+/// iperf3 skips such datagrams too; the achieved rate then shows the limit.
+fn is_full_queue(error: &io::Error) -> bool {
+    // ENOBUFS on macOS and Linux, WSAENOBUFS on Windows.
+    let code = if cfg!(windows) {
+        10_055
+    } else if cfg!(target_os = "linux") {
+        105
+    } else {
+        55
+    };
+    error.raw_os_error() == Some(code)
+}
+
 pub(super) async fn tcp_send(
     id: usize,
     socket: &mut TcpStream,
@@ -124,7 +138,15 @@ pub(super) async fn udp_send(
         let sent = tokio::select! {biased;
             _=cancellation.cancelled()=>return Err(ThroughputError::Cancelled),
             _=tokio::time::sleep_until(end)=>break,
-            result=socket.send(&packet)=>result.map_err(|e|ThroughputError::io("UDP send",e))?
+            result=socket.send(&packet)=>match result {
+                Err(error) if is_full_queue(&error) => {
+                    sequence -= 1;
+                    deadline = next_deadline(deadline, interval, Instant::now());
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    continue;
+                }
+                result => result.map_err(|e|ThroughputError::io("UDP send",e))?,
+            }
         };
         if sent != packet.len() {
             return Err(ThroughputError::io(
@@ -289,6 +311,13 @@ mod tests {
         assert_eq!(measured.jitter, 0.5 / 16.0);
         assert_eq!(measured.bytes, 16);
         assert_eq!(measured.expected(), 1);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_full_interface_queue_is_not_a_send_failure() {
+        let full = if cfg!(target_os = "linux") { 105 } else { 55 };
+        assert!(is_full_queue(&io::Error::from_raw_os_error(full)));
+        assert!(!is_full_queue(&io::ErrorKind::ConnectionRefused.into()));
     }
     #[test]
     fn pacer_drops_backlog_after_a_stall() {

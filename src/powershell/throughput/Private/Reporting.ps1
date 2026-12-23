@@ -197,7 +197,7 @@ function Build-RunSummary {
       PowerShellVersion = [string]$PSVersionTable.PSVersion
       OS                = [string]$PSVersionTable.OS
     }
-    FailureBreakdown = if ($failed.Count -gt 0) {
+    FailureBreakdown = @(if ($failed.Count -gt 0) {
       $groups = @{}
       foreach ($f in $failed) {
         $reason = if ($f.JsonParseError) { 'JSON parse error' }
@@ -211,7 +211,7 @@ function Build-RunSummary {
       $groups.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object {
         [pscustomobject]@{ Reason = $_.Key; Count = $_.Value }
       }
-    } else { @() }
+    })
     ThresholdBreaches   = $thresholdBreaches
     ThresholdBreachCount = $thresholdBreaches.Count
     TopFailures     = $topFailures

@@ -33,7 +33,7 @@ function inputs(): Inputs {
 }
 
 export function currentRequest(): Request {
-  return workflowRequest(state.flow, inputs(), state.loadedWorkflowEnvelope);
+  return workflowRequest(state.flow, inputs());
 }
 
 type Stage = 'configure' | 'planning' | 'ready' | 'error';
@@ -64,7 +64,9 @@ function previewIsFresh(): boolean {
 
 export function updateAvailability() {
   const capability = capabilityFor(state.doctor, state.flow, control('engine').value);
-  $('capability').textContent = capabilityNotice(capability);
+  const notice = capabilityNotice(capability);
+  // Polling calls this; rewriting unchanged text would clear the user's selection.
+  if ($('capability').textContent !== notice) $('capability').textContent = notice;
   $('capability').dataset.available = String(capability.available);
   const disabled = disabledControls({
     native,

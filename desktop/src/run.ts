@@ -9,6 +9,8 @@ import { state } from './state';
 const pollInterval = 250;
 // A successful poll clears only an error the poller wrote, so a cancel failure stays visible.
 let pollErrorShown = false;
+// The activity log is opened once per failed run, so the user can close it again.
+let openedFailure = '';
 
 function renderRun() {
   const run = state.run;
@@ -17,12 +19,18 @@ function renderRun() {
   $('run-strip').dataset.state = run.state;
   const summary = runSummary(run);
   if ($('run-title').textContent !== summary.title) $('run-title').textContent = summary.title;
-  $('run-count').textContent = summary.count;
+  if ($('run-count').textContent !== summary.count) $('run-count').textContent = summary.count;
   const progress = $<HTMLProgressElement>('run-progress');
   progress.max = Math.max(run.total, 1);
   progress.value = run.completed;
   // Rewriting unchanged text every poll would clear the user's selection.
   if ($('run-logs').textContent !== summary.logs) $('run-logs').textContent = summary.logs;
+  if (run.state === 'failed' && openedFailure !== run.run_id) {
+    openedFailure = run.run_id;
+    $('run-strip').querySelector('details')!.open = true;
+    // The reason is the last line.
+    $('run-logs').scrollTop = $('run-logs').scrollHeight;
+  }
   control('cancel').disabled = run.state !== 'running';
   $('cancel').hidden = !active(run);
   $('open-run').hidden = !run.report_path;

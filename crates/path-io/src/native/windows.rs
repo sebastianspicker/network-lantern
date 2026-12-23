@@ -1,10 +1,12 @@
-use super::{begin_probe, cancelled_sample, timeout_sample};
+use super::{
+    begin_probe, cancelled_sample, elapsed_ms, is_udp_arrival, reply_sample, response_sample,
+    timeout_sample, unreachable_sample,
+};
 use crate::{
-    HopResult, NativeAccess, ProbeError, ProbeIdentity, RoundParameters, Sample, SampleStatus,
-    TcpTraceMode,
+    NativeAccess, ProbeError, ProbeIdentity, RoundParameters, Sample, SampleStatus, TcpTraceMode,
 };
 use lantern_packet::{
-    AddressFamily, IcmpKind, ProbeKey, TransportProtocol, build_icmpv4_echo, build_icmpv6_echo,
+    AddressFamily, ParsedIcmp, ProbeKey, TransportProtocol, build_icmpv4_echo, build_icmpv6_echo,
     parse_icmp_response,
 };
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -19,6 +21,10 @@ use tokio_util::sync::CancellationToken;
 
 type ReceivedPacket = Option<(Vec<u8>, Option<IpAddr>)>;
 
+/// How long one wait may block before cancellation is checked again.
+const POLL_SLICE: Duration = Duration::from_millis(25);
+const WSAEMSGSIZE: i32 = 10_040;
+
 pub(super) fn probe_once(
     target: SocketAddr,
     identifier: u16,
@@ -28,204 +34,156 @@ pub(super) fn probe_once(
     cancellation: &CancellationToken,
 ) -> Result<Sample, ProbeError> {
     let family = family(target.ip());
-    let socket = RawSocket::new_icmp(family, parameters.timeout.min(Duration::from_millis(100)))?;
+    let socket = RawSocket::new_icmp(family)?;
     if let Some(ttl) = ttl {
         socket.set_hop_limit(family, ttl)?;
     }
     socket.set_traffic_class(family, parameters.traffic_class)?;
-    if parameters.dont_fragment && family == AddressFamily::Ipv4 {
-        set_windows_option(&socket.socket, 0, 14, 1, "set IPv4 do-not-fragment")?;
+    if parameters.dont_fragment {
+        // IP_DONTFRAGMENT and IPV6_DONTFRAG share the value 14.
+        let level = if family == AddressFamily::Ipv4 { 0 } else { 41 };
+        set_windows_option(&socket.socket, level, 14, 1, "forbid probe fragmentation")?;
     }
     let payload = vec![0x4c; parameters.payload_size];
     let packet = match target.ip() {
         IpAddr::V4(_) => build_icmpv4_echo(identifier, sequence, &payload),
         IpAddr::V6(destination) => {
-            let IpAddr::V6(source) = source_for(target)? else {
-                return Err(ProbeError::Io {
-                    operation: "select IPv6 source",
-                    message: "source family mismatch".into(),
-                });
+            let source = match source_for(target) {
+                Ok(IpAddr::V6(source)) => source,
+                Ok(IpAddr::V4(_)) => {
+                    return Err(ProbeError::Io {
+                        operation: "select IPv6 source",
+                        message: "source family mismatch".into(),
+                    });
+                }
+                Err(error) => return unsent_sample(sequence, "select IPv6 source", error),
             };
             build_icmpv6_echo(source, destination, identifier, sequence, &payload)
         }
     };
     let started = Instant::now();
-    begin_probe(cancellation, || socket.send_to(&packet, target))?;
+    match begin_probe(cancellation, || {
+        Ok(socket.send_to(&packet, with_port(target, 0)))
+    })? {
+        Ok(()) => {}
+        // The probe exceeds the MTU of the local interface, which answers the
+        // question a do-not-fragment probe asks.
+        Err(error) if parameters.dont_fragment && error.raw_os_error() == Some(WSAEMSGSIZE) => {
+            return Ok(unreachable_sample(sequence));
+        }
+        Err(error) => return unsent_sample(sequence, "send raw probe", error),
+    }
     let key = ProbeKey::icmp(family, identifier, sequence);
-    while started.elapsed() < parameters.timeout {
+    let deadline = started + parameters.timeout;
+    while Instant::now() < deadline {
         if cancellation.is_cancelled() {
             return Ok(cancelled_sample(sequence));
         }
-        let received = socket.receive()?;
+        let response = socket.next_response(&key, deadline, cancellation)?;
         if cancellation.is_cancelled() {
             return Ok(cancelled_sample(sequence));
         }
-        let Some((bytes, source)) = received else {
-            continue;
-        };
-        let Ok(mut response) = parse_icmp_response(&bytes, family) else {
-            continue;
-        };
-        if !response.correlates(&key) {
-            continue;
+        if let Some(response) = response {
+            return Ok(response_sample(sequence, response, elapsed_ms(started)));
         }
-        if response.source.is_none() {
-            response.source = source;
-        }
-        let status = match response.kind {
-            IcmpKind::EchoReply => SampleStatus::Reply,
-            IcmpKind::TimeExceeded => SampleStatus::TimeExceeded,
-            _ => SampleStatus::Unreachable,
-        };
-        return Ok(Sample {
-            sequence,
-            hop: response.source,
-            elapsed_ms: Some(started.elapsed().as_secs_f64() * 1000.0),
-            status,
-            next_hop_mtu: response.next_hop_mtu,
-            mpls: response.mpls_labels,
-        });
     }
     Ok(timeout_sample(sequence))
 }
 
-pub fn udp_trace_scoped(
+pub(super) fn udp_trace_probe(
     target: SocketAddr,
-    first_ttl: u8,
+    ttl: u8,
     parameters: &RoundParameters,
-    base_port: u16,
+    destination_port: u16,
     cancellation: &CancellationToken,
-) -> Result<Vec<HopResult>, ProbeError> {
-    validate_hops(first_ttl, parameters.max_hops)?;
+) -> Result<Sample, ProbeError> {
     let family = family(target.ip());
+    let sequence = u16::from(ttl);
     let sender = UdpSocket::bind(unspecified(family))
         .map_err(|error| io_error("bind UDP trace socket", error))?;
     let source_port = sender
         .local_addr()
         .map_err(|error| io_error("read UDP source port", error))?
         .port();
-    let listener = RawSocket::new_icmp(family, parameters.timeout.min(Duration::from_millis(100)))?;
-    let mut hops = Vec::new();
-    for ttl in first_ttl..=parameters.max_hops {
+    let listener = RawSocket::new_icmp(family)?;
+    let reference = socket2::SockRef::from(&sender);
+    match family {
+        AddressFamily::Ipv4 => reference.set_ttl_v4(u32::from(ttl)),
+        AddressFamily::Ipv6 => reference.set_unicast_hops_v6(u32::from(ttl)),
+    }
+    .map_err(|error| io_error("set UDP hop limit", error))?;
+    set_socket_traffic_class(&reference, family, parameters.traffic_class)?;
+    let payload = vec![0x4c; parameters.payload_size];
+    let destination = with_port(target, destination_port);
+    let started = Instant::now();
+    if let Err(error) = begin_probe(cancellation, || Ok(sender.send_to(&payload, destination)))? {
+        return unsent_sample(sequence, "send UDP trace probe", error);
+    }
+    let key = ProbeKey::ports(
+        family,
+        TransportProtocol::Udp,
+        source_port,
+        destination_port,
+    );
+    let deadline = started + parameters.timeout;
+    while Instant::now() < deadline {
         if cancellation.is_cancelled() {
-            if hops.is_empty() {
-                return Err(ProbeError::Cancelled);
-            }
-            break;
+            return Ok(cancelled_sample(sequence));
         }
-        let reference = socket2::SockRef::from(&sender);
-        match family {
-            AddressFamily::Ipv4 => reference.set_ttl_v4(u32::from(ttl)),
-            AddressFamily::Ipv6 => reference.set_unicast_hops_v6(u32::from(ttl)),
+        let response = listener.next_response(&key, deadline, cancellation)?;
+        if cancellation.is_cancelled() {
+            return Ok(cancelled_sample(sequence));
         }
-        .map_err(|error| io_error("set UDP hop limit", error))?;
-        set_socket_traffic_class(&reference, family, parameters.traffic_class)?;
-        let port = base_port.checked_add(ttl.into()).ok_or_else(|| {
-            ProbeError::InvalidPlan("UDP destination port range overflows".into())
-        })?;
-        let started = Instant::now();
-        begin_probe(cancellation, || {
-            sender
-                .send_to(
-                    &vec![0x4c; parameters.payload_size],
-                    with_port(target, port),
-                )
-                .map_err(|error| io_error("send UDP trace probe", error))
-        })?;
-        let key = ProbeKey::ports(family, TransportProtocol::Udp, source_port, port);
-        let mut observed = None;
-        let mut cancelled = false;
-        while started.elapsed() < parameters.timeout {
-            if cancellation.is_cancelled() {
-                cancelled = true;
-                break;
+        if let Some(response) = response {
+            let arrived =
+                is_udp_arrival(target.ip(), response.kind, response.code, response.source);
+            let mut sample = response_sample(sequence, response, elapsed_ms(started));
+            if arrived {
+                sample.status = SampleStatus::Reply;
             }
-            let received = listener.receive()?;
-            if cancellation.is_cancelled() {
-                cancelled = true;
-                break;
-            }
-            let Some((bytes, source)) = received else {
-                continue;
-            };
-            let Ok(mut response) = parse_icmp_response(&bytes, family) else {
-                continue;
-            };
-            if !response.correlates(&key) {
-                continue;
-            }
-            if response.source.is_none() {
-                response.source = source;
-            }
-            let reached = response.kind == IcmpKind::DestinationUnreachable
-                && response.source == Some(target.ip())
-                && is_port_unreachable(family, response.code);
-            observed = Some((
-                Sample {
-                    sequence: ttl.into(),
-                    hop: response.source,
-                    elapsed_ms: Some(started.elapsed().as_secs_f64() * 1000.0),
-                    status: if reached {
-                        SampleStatus::Reply
-                    } else if response.kind == IcmpKind::TimeExceeded {
-                        SampleStatus::TimeExceeded
-                    } else {
-                        SampleStatus::Unreachable
-                    },
-                    next_hop_mtu: response.next_hop_mtu,
-                    mpls: response.mpls_labels,
-                },
-                reached,
-            ));
-            break;
-        }
-        let (sample, reached) = if cancelled {
-            (cancelled_sample(ttl.into()), false)
-        } else {
-            observed.unwrap_or_else(|| (timeout_sample(ttl.into()), false))
-        };
-        hops.push(HopResult {
-            ttl,
-            address: sample.hop,
-            reached_destination: reached,
-            samples: vec![sample],
-        });
-        if reached || cancelled {
-            break;
+            return Ok(sample);
         }
     }
-    Ok(hops)
+    Ok(timeout_sample(sequence))
 }
 
-pub fn tcp_trace_probe_scoped(
+pub(super) fn tcp_trace_probe(
     target: SocketAddr,
     ttl: u8,
     parameters: &RoundParameters,
     destination_port: u16,
-    identity: ProbeIdentity,
+    _identity: ProbeIdentity,
     cancellation: &CancellationToken,
-) -> Result<HopResult, ProbeError> {
-    validate_hops(ttl, parameters.max_hops)?;
-    if destination_port == 0 {
-        return Err(ProbeError::InvalidPlan(
-            "TCP destination port must be positive".into(),
-        ));
-    }
+) -> Result<Sample, ProbeError> {
     let family = family(target.ip());
-    // Windows supplies the TCP sequence number, so a per-probe source port is
-    // the correlation identity for quoted TCP headers.
-    let source_port = 49_152 + (identity.ordinal % 16_383) as u16;
+    let sequence = u16::from(ttl);
     // Without raw ICMP access an unelevated trace detects only the destination.
-    let icmp = match RawSocket::new_icmp(family, Duration::from_millis(50)) {
+    let icmp = match RawSocket::new_icmp(family) {
         Ok(socket) => Some(socket),
         Err(ProbeError::Permission { .. } | ProbeError::Unsupported { .. }) => None,
         Err(error) => return Err(error),
     };
+    if let Some(icmp) = &icmp {
+        icmp.socket
+            .set_nonblocking(true)
+            .map_err(|error| io_error("set ICMP listener nonblocking", error))?;
+    }
     let connector = Socket::new(domain(family), Type::STREAM, Some(Protocol::TCP))
         .map_err(|error| io_error("open TCP trace socket", error))?;
     connector
-        .bind(&SockAddr::from(with_port(unspecified(family), source_port)))
+        .bind(&SockAddr::from(unspecified(family)))
         .map_err(|error| io_error("bind TCP trace source port", error))?;
+    // Windows supplies the TCP sequence number, so the source port it assigned
+    // is the correlation identity for quoted TCP headers.
+    let source_port = connector
+        .local_addr()
+        .map_err(|error| io_error("read TCP trace source port", error))?
+        .as_socket()
+        .map(|address| address.port())
+        .ok_or_else(|| ProbeError::Io {
+            operation: "read TCP trace source port",
+            message: "socket has no IP address".into(),
+        })?;
     connector
         .set_nonblocking(true)
         .map_err(|error| io_error("set TCP trace nonblocking", error))?;
@@ -236,132 +194,110 @@ pub fn tcp_trace_probe_scoped(
     .map_err(|error| io_error("set TCP trace hop limit", error))?;
     set_socket_traffic_class(&connector, family, parameters.traffic_class)?;
     let started = Instant::now();
-    let destination = with_port(target, destination_port);
-    let connect_result = begin_probe(cancellation, || {
-        Ok(connector.connect(&SockAddr::from(destination)))
-    })?;
-    let immediately_reached = match connect_result {
-        Ok(()) => true,
-        Err(error)
-            if error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(10035) =>
-        {
-            false
+    let destination = SockAddr::from(with_port(target, destination_port));
+    match begin_probe(cancellation, || Ok(connector.connect(&destination)))? {
+        Ok(()) => return Ok(reply_sample(sequence, target.ip(), elapsed_ms(started))),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+        Err(error) => {
+            return connect_error_sample(sequence, target.ip(), &error, elapsed_ms(started))
+                .ok_or_else(|| io_error("start TCP trace connection", error));
         }
-        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => true,
-        Err(error) => return Err(io_error("start TCP trace connection", error)),
-    };
-    if cancellation.is_cancelled() {
-        let sample = cancelled_sample(ttl.into());
-        return Ok(HopResult {
-            ttl,
-            address: None,
-            reached_destination: false,
-            samples: vec![sample],
-        });
-    }
-    if immediately_reached {
-        let sample = reply_sample(ttl, target.ip(), started.elapsed());
-        return Ok(HopResult {
-            ttl,
-            address: sample.hop,
-            reached_destination: true,
-            samples: vec![sample],
-        });
     }
     let key = ProbeKey::tcp(family, source_port, destination_port, None);
-    while started.elapsed() < parameters.timeout {
+    let deadline = started + parameters.timeout;
+    while Instant::now() < deadline {
         if cancellation.is_cancelled() {
-            let sample = cancelled_sample(ttl.into());
-            return Ok(HopResult {
-                ttl,
-                address: None,
-                reached_destination: false,
-                samples: vec![sample],
-            });
+            return Ok(cancelled_sample(sequence));
         }
-        let icmp_packet = match &icmp {
-            Some(icmp) => icmp.receive()?,
-            None => {
-                std::thread::sleep(Duration::from_millis(5));
-                None
-            }
-        };
+        wait_ready(&connector, icmp.as_ref());
         if cancellation.is_cancelled() {
-            let sample = cancelled_sample(ttl.into());
-            return Ok(HopResult {
-                ttl,
-                address: None,
-                reached_destination: false,
-                samples: vec![sample],
-            });
+            return Ok(cancelled_sample(sequence));
         }
-        if let Some((bytes, source_address)) = icmp_packet
-            && let Ok(mut response) = parse_icmp_response(&bytes, family)
-            && response.correlates(&key)
+        if let Some(icmp) = &icmp
+            && let Some(response) = icmp.next_response(&key, deadline, cancellation)?
         {
-            if response.source.is_none() {
-                response.source = source_address;
-            }
-            let sample = Sample {
-                sequence: ttl.into(),
-                hop: response.source,
-                elapsed_ms: Some(started.elapsed().as_secs_f64() * 1000.0),
-                status: if response.kind == IcmpKind::TimeExceeded {
-                    SampleStatus::TimeExceeded
-                } else {
-                    SampleStatus::Unreachable
-                },
-                next_hop_mtu: response.next_hop_mtu,
-                mpls: response.mpls_labels,
-            };
-            return Ok(HopResult {
-                ttl,
-                address: sample.hop,
-                reached_destination: false,
-                samples: vec![sample],
-            });
+            return Ok(response_sample(sequence, response, elapsed_ms(started)));
         }
-        let connect_error = connector
+        if let Some(error) = connector
             .take_error()
-            .map_err(|error| io_error("read TCP trace connection status", error))?;
-        if cancellation.is_cancelled() {
-            let sample = cancelled_sample(ttl.into());
-            return Ok(HopResult {
-                ttl,
-                address: None,
-                reached_destination: false,
-                samples: vec![sample],
-            });
+            .map_err(|error| io_error("read TCP trace connection status", error))?
+        {
+            return connect_error_sample(sequence, target.ip(), &error, elapsed_ms(started))
+                .ok_or_else(|| io_error("complete TCP trace connection", error));
         }
-        if let Some(error) = connect_error {
-            if error.kind() == io::ErrorKind::ConnectionRefused {
-                let sample = reply_sample(ttl, target.ip(), started.elapsed());
-                return Ok(HopResult {
-                    ttl,
-                    address: sample.hop,
-                    reached_destination: true,
-                    samples: vec![sample],
-                });
-            }
-            return Err(io_error("complete TCP trace connection", error));
-        }
-        if connector.peer_addr().is_ok() && !cancellation.is_cancelled() {
-            let sample = reply_sample(ttl, target.ip(), started.elapsed());
-            return Ok(HopResult {
-                ttl,
-                address: sample.hop,
-                reached_destination: true,
-                samples: vec![sample],
-            });
+        if connector.peer_addr().is_ok() {
+            return Ok(reply_sample(sequence, target.ip(), elapsed_ms(started)));
         }
     }
-    let sample = timeout_sample(ttl.into());
-    Ok(HopResult {
-        ttl,
-        address: None,
-        reached_destination: false,
-        samples: vec![sample],
-    })
+    Ok(timeout_sample(sequence))
+}
+
+/// Wait until the connection finishes, an ICMP message arrives or one slice
+/// passes. The short sleep keeps a socket that stays ready from spinning, and
+/// it is the whole wait should polling itself fail.
+fn wait_ready(connector: &Socket, icmp: Option<&RawSocket>) {
+    const POLLWRNORM: i16 = 0x0010;
+    const POLLRDNORM: i16 = 0x0100;
+    let mut fds = vec![PollFd {
+        socket: connector.as_raw_socket() as usize,
+        events: POLLWRNORM,
+        revents: 0,
+    }];
+    if let Some(icmp) = icmp {
+        fds.push(PollFd {
+            socket: icmp.socket.as_raw_socket() as usize,
+            events: POLLRDNORM,
+            revents: 0,
+        });
+    }
+    let ready = unsafe {
+        WSAPoll(
+            fds.as_mut_ptr(),
+            fds.len() as u32,
+            POLL_SLICE.as_millis() as i32,
+        )
+    };
+    if ready != 0 && fds[0].revents == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// What a failed connection says about the path when no ICMP message explains
+/// it: a refusal or reset comes from the target itself.
+fn connect_error_sample(
+    sequence: u16,
+    target: IpAddr,
+    error: &io::Error,
+    elapsed_ms: f64,
+) -> Option<Sample> {
+    match error.kind() {
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset => {
+            Some(reply_sample(sequence, target, elapsed_ms))
+        }
+        io::ErrorKind::TimedOut => Some(timeout_sample(sequence)),
+        _ => is_route_error(error).then(|| unreachable_sample(sequence)),
+    }
+}
+
+/// No route, link down, full queue or lost address: one unanswered probe.
+fn is_route_error(error: &io::Error) -> bool {
+    // WSAEADDRNOTAVAIL, WSAENETDOWN, WSAENETUNREACH, WSAENOBUFS, WSAEHOSTDOWN, WSAEHOSTUNREACH
+    matches!(
+        error.raw_os_error(),
+        Some(10_049 | 10_050 | 10_051 | 10_055 | 10_064 | 10_065)
+    )
+}
+
+fn unsent_sample(
+    sequence: u16,
+    operation: &'static str,
+    error: io::Error,
+) -> Result<Sample, ProbeError> {
+    if is_route_error(&error) {
+        Ok(unreachable_sample(sequence))
+    } else {
+        Err(io_error(operation, error))
+    }
 }
 
 /// Report which native sockets this process may open. Each socket is opened and
@@ -390,7 +326,7 @@ struct RawSocket {
     socket: Socket,
 }
 impl RawSocket {
-    fn new_icmp(family: AddressFamily, timeout: Duration) -> Result<Self, ProbeError> {
+    fn new_icmp(family: AddressFamily) -> Result<Self, ProbeError> {
         Self::new(
             family,
             if family == AddressFamily::Ipv4 {
@@ -398,20 +334,42 @@ impl RawSocket {
             } else {
                 Protocol::ICMPV6
             },
-            timeout,
         )
     }
-    fn new(
-        family: AddressFamily,
-        protocol: Protocol,
-        timeout: Duration,
-    ) -> Result<Self, ProbeError> {
+    fn new(family: AddressFamily, protocol: Protocol) -> Result<Self, ProbeError> {
         let socket = Socket::new(domain(family), Type::RAW, Some(protocol))
             .map_err(|error| io_error("open raw socket", error))?;
+        // Winsock refuses to receive on a socket that was neither bound nor sent from.
         socket
-            .set_read_timeout(Some(timeout))
+            .bind(&SockAddr::from(unspecified(family)))
+            .map_err(|error| io_error("bind raw socket", error))?;
+        socket
+            .set_read_timeout(Some(POLL_SLICE))
             .map_err(|error| io_error("set raw socket timeout", error))?;
         Ok(Self { socket })
+    }
+
+    /// The next received ICMP message that answers or quotes the probe `key`,
+    /// or `None` once nothing more is waiting. Unrelated messages can arrive
+    /// without a pause, so the deadline and a cancellation end the search too.
+    fn next_response(
+        &self,
+        key: &ProbeKey,
+        deadline: Instant,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<ParsedIcmp>, ProbeError> {
+        while Instant::now() < deadline
+            && !cancellation.is_cancelled()
+            && let Some((bytes, source)) = self.receive()?
+        {
+            if let Ok(mut response) = parse_icmp_response(&bytes, key.family)
+                && response.correlates(key)
+            {
+                response.source = response.source.or(source);
+                return Ok(Some(response));
+            }
+        }
+        Ok(None)
     }
     fn set_hop_limit(&self, family: AddressFamily, ttl: u8) -> Result<(), ProbeError> {
         match family {
@@ -427,18 +385,11 @@ impl RawSocket {
     ) -> Result<(), ProbeError> {
         set_socket_traffic_class(&self.socket, family, value)
     }
-    fn send_to(&self, bytes: &[u8], target: SocketAddr) -> Result<(), ProbeError> {
-        let sent = self
-            .socket
-            .send_to(bytes, &SockAddr::from(target))
-            .map_err(|error| io_error("send raw probe", error))?;
-        if sent == bytes.len() {
+    fn send_to(&self, bytes: &[u8], target: SocketAddr) -> io::Result<()> {
+        if self.socket.send_to(bytes, &SockAddr::from(target))? == bytes.len() {
             Ok(())
         } else {
-            Err(ProbeError::Io {
-                operation: "send raw probe",
-                message: "short write".into(),
-            })
+            Err(io::Error::other("short write"))
         }
     }
     fn receive(&self) -> Result<ReceivedPacket, ProbeError> {
@@ -530,50 +481,18 @@ fn unspecified(family: AddressFamily) -> SocketAddr {
         AddressFamily::Ipv6 => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
     }
 }
-fn validate_hops(first: u8, max: u8) -> Result<(), ProbeError> {
-    if first == 0 || first > max {
-        Err(ProbeError::InvalidPlan(
-            "first TTL must be between 1 and max hops".into(),
-        ))
-    } else {
-        Ok(())
-    }
-}
 fn with_port(mut address: SocketAddr, port: u16) -> SocketAddr {
     address.set_port(port);
     address
 }
 
-fn source_for(mut target: SocketAddr) -> Result<IpAddr, ProbeError> {
-    let socket = UdpSocket::bind(unspecified(family(target.ip())))
-        .map_err(|error| io_error("select source address", error))?;
+fn source_for(mut target: SocketAddr) -> io::Result<IpAddr> {
+    let socket = UdpSocket::bind(unspecified(family(target.ip())))?;
     target.set_port(9);
-    socket
-        .connect(target)
-        .map_err(|error| io_error("select source address", error))?;
-    socket
-        .local_addr()
-        .map(|value| value.ip())
-        .map_err(|error| io_error("read source address", error))
+    socket.connect(target)?;
+    Ok(socket.local_addr()?.ip())
 }
 
-fn is_port_unreachable(family: AddressFamily, code: u8) -> bool {
-    matches!(
-        (family, code),
-        (AddressFamily::Ipv4, 3) | (AddressFamily::Ipv6, 4)
-    )
-}
-
-fn reply_sample(ttl: u8, target: IpAddr, elapsed: Duration) -> Sample {
-    Sample {
-        sequence: ttl.into(),
-        hop: Some(target),
-        elapsed_ms: Some(elapsed.as_secs_f64() * 1000.0),
-        status: SampleStatus::Reply,
-        next_hop_mtu: None,
-        mpls: Vec::new(),
-    }
-}
 fn io_error(operation: &'static str, error: io::Error) -> ProbeError {
     if error.kind() == io::ErrorKind::PermissionDenied {
         ProbeError::Permission {
@@ -588,8 +507,40 @@ fn io_error(operation: &'static str, error: io::Error) -> ProbeError {
     }
 }
 
+/// `WSAPOLLFD`
+#[repr(C)]
+struct PollFd {
+    socket: usize,
+    events: i16,
+    revents: i16,
+}
+
 #[link(name = "Ws2_32")]
 unsafe extern "system" {
+    fn WSAPoll(fds: *mut PollFd, count: u32, timeout: i32) -> i32;
     fn setsockopt(socket: usize, level: i32, option: i32, value: *const i8, length: i32) -> i32;
     fn WSAGetLastError() -> i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icmp_listener_reports_silence_instead_of_an_unbound_socket_error() {
+        match RawSocket::new_icmp(AddressFamily::Ipv4) {
+            Ok(listener) => {
+                let key = ProbeKey::icmp(AddressFamily::Ipv4, 1, 1);
+                let deadline = Instant::now() + Duration::from_secs(1);
+                assert!(
+                    listener
+                        .next_response(&key, deadline, &CancellationToken::new())
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            Err(ProbeError::Permission { .. }) => {}
+            Err(error) => panic!("{error}"),
+        }
+    }
 }

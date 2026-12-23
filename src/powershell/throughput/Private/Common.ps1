@@ -13,7 +13,8 @@ $script:ExitCodes = @{
   Internal         = 16
 }
 $script:MaxUdpSaturationIterations = 1000
-$script:MaxJsonTextLength          = 1MB   # 1048576 chars
+$script:Iperf3StdOutCeilingBytes   = 10MB  # most stdout captured from one iperf3 run
+$script:MaxJsonTextLength          = $script:Iperf3StdOutCeilingBytes  # the parser accepts whatever capture keeps
 $script:MaxTopFailures             = 10
 $script:DefaultTraceHops           = 5
 $script:InvariantCulture           = [System.Globalization.CultureInfo]::InvariantCulture

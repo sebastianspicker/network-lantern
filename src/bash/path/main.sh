@@ -19,7 +19,7 @@ Runs an MTR test matrix (types x rounds x hosts) and writes:
 
 Default log directory: LOG_DIR env or ~/logs.
 Default host config: <repo>/config/hosts.conf (loaded when present).
-Per-run timeout: MTR_TIMEOUT_SECONDS env (default: 360).
+Per-run timeout: MTR_TIMEOUT_SECONDS env (default: 360, range: 1-86400).
 
 Usage:
   ./apps/path/test-network-path.sh [options]
@@ -119,7 +119,9 @@ path_parse_options() {
 
 path_validate_startup_options() {
 	validate_path_option "log-dir" "$log_dir"
-	[[ "$MTR_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]] || die "MTR_TIMEOUT_SECONDS must be a positive integer."
+	if ! [[ "$MTR_TIMEOUT_SECONDS" =~ ^[1-9][0-9]{0,4}$ ]] || ((MTR_TIMEOUT_SECONDS > 86400)); then
+		die "MTR_TIMEOUT_SECONDS must be an integer from 1 to 86400."
+	fi
 	require_bash4
 	if ((list_types)); then
 		print_list "${PATH_ALL_TEST_TYPES[@]}"
@@ -198,6 +200,10 @@ path_prepare_logs() {
 	fi
 	: >"$JSON_LOG"
 	: >"$TABLE_LOG"
+	# Two spellings of one path pass the string check above.
+	if [[ "$JSON_LOG" -ef "$TABLE_LOG" ]]; then
+		die "JSON log and table log must be different files: $JSON_LOG"
+	fi
 }
 
 path_cleanup_and_exit() {

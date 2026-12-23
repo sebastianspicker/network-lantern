@@ -60,8 +60,13 @@ function Measure-NetworkThroughput {
     # Resolve the default as a relative path too, so a pre-existing .iperf3
     # reparse point cannot redirect the default profile store outside cwd.
     $defaultProfile = if (-not $PSBoundParameters.ContainsKey('ProfilesFile')) { 'Default' } else { $null }
-    $profileResolution = Resolve-ProfilesFilePath -ProfilesFile $effective['ProfilesFile'] -Provenance $defaultProfile
-    $effective['ProfilesFile'] = $profileResolution.Path
+    # Resolving refuses the default and relative paths in an elevated process, which must
+    # not stop a run that neither loads, saves nor lists profiles.
+    $usesProfiles = $effective['ProfileName'] -or $effective['SaveProfile'] -or $effective['ListProfiles']
+    if ($usesProfiles -or -not (Test-Iperf3ProcessIsElevated)) {
+      $profileResolution = Resolve-ProfilesFilePath -ProfilesFile $effective['ProfilesFile'] -Provenance $defaultProfile
+      $effective['ProfilesFile'] = $profileResolution.Path
+    }
 
     if ($effective['ProfileName'] -and -not $effective['SaveProfile'] -and -not $effective['ListProfiles']) {
       $profileParams = Get-Iperf3ProfileParametersCore -ProfileName $effective['ProfileName'] -Resolution $profileResolution -StrictConfiguration:$strict
@@ -82,6 +87,9 @@ function Measure-NetworkThroughput {
       if ($effective['PassThru']) { return [pscustomobject]@{ Mode = 'ListProfiles'; Profiles = $names; ProfilesFile = $effective['ProfilesFile'] } }
       return
     }
+    # .NET file APIs resolve a relative path against the process directory, not the PowerShell location.
+    # EffectiveParameters keeps the text as given, so that a window can save it back unchanged.
+    $outDirPath = $PSCmdlet.GetUnresolvedProviderPathFromPSPath([string]$effective['OutDir'])
     if (-not $effective['Target']) { Write-Iperf3Error -Message 'Target is required. Provide -Target ''hostname'' directly or via a saved profile (-ProfileName).' -ErrorId 'NetworkLantern.Throughput.InputValidation' }
     if (-not (Test-ValidHostnameOrIP -Name ([string]$effective['Target']))) { Write-Iperf3Error -Message "Invalid Target: '$($effective['Target'])'. Must be a valid hostname or IP address." -ErrorId 'NetworkLantern.Throughput.InputValidation' -TargetObject $effective['Target'] }
     if ($effective['SaveProfile']) {
@@ -99,8 +107,8 @@ function Measure-NetworkThroughput {
     $startedUtc = (Get-Date).ToUniversalTime()
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     $ts = Get-Date -Format 'yyyyMMdd_HHmmss_fff'
-    $jsonPath = Join-Path -Path $effective['OutDir'] -ChildPath "iperf3_results_$ts.json"
-    $csvPath = Join-Path -Path $effective['OutDir'] -ChildPath "iperf3_summary_$ts.csv"
+    $jsonPath = Join-Path -Path $outDirPath -ChildPath "iperf3_results_$ts.json"
+    $csvPath = Join-Path -Path $outDirPath -ChildPath "iperf3_summary_$ts.csv"
     $caps = $null
     if ([bool]$effective['WhatIf']) {
       try { $caps = Get-Iperf3Capability }
@@ -135,7 +143,7 @@ function Measure-NetworkThroughput {
       Write-Iperf3Error -Message "Planned test count $($plan.TotalApprox) exceeds MaxTotalTests $($plan.MaxTotalTests). Increase MaxTotalTests or reduce the test matrix." -ErrorId 'NetworkLantern.Throughput.InputValidation' -TargetObject $plan.TotalApprox
     }
 
-    $null = New-Item -ItemType Directory -Path $effective['OutDir'] -Force
+    $null = New-Item -ItemType Directory -Path $outDirPath -Force
     try {
       $conn = Get-TestSuiteConnectivity -Target ([string]$effective['Target']) -Port ([int]$effective['Port']) -IpVersion ([string]$effective['IpVersion']) -SkipReachabilityCheck:([bool]$effective['SkipReachabilityCheck']) -DisableMtuProbe:([bool]$effective['DisableMtuProbe']) -MtuSizes @($effective['MtuSizes']) -ConnectTimeoutMs ([int]$effective['ConnectTimeoutMs'])
     }
@@ -169,7 +177,7 @@ function Measure-NetworkThroughput {
     catch { $interruption = $_ }
     $final = [pscustomobject]@{
       Timestamp = $ts; Target = [string]$effective['Target']; Port = [int]$effective['Port']; Stack = $stack; Iperf3Version = $caps.VersionText; BidirSupported = $caps.BidirSupported
-      MtuProbe = [pscustomobject]@{ Enabled = (-not [bool]$effective['DisableMtuProbe']); Sizes = @($effective['MtuSizes']); FailedSizes = @($mtuFails) }
+      MtuProbe = [pscustomobject]@{ Enabled = $conn.MtuProbed; Sizes = @($effective['MtuSizes']); FailedSizes = @($mtuFails) }
       NetConnection = [pscustomobject]@{ TcpTestSucceeded = $net.Tcp.TcpTestSucceeded; RemoteAddress = $net.Tcp.RemoteAddress; PingSucceeded = $net.Tcp.PingSucceeded; TraceRoute = if ($net.Trace) { $net.Trace.TraceRoute } else { $null } }
       Results = $allResults.ToArray()
     }
@@ -177,7 +185,7 @@ function Measure-NetworkThroughput {
     $interruptionParams = @{}
     if ($interruption) { $interruptionParams['Interruption'] = [string]$interruption.Exception.Message }
     try {
-      $finalize = Write-FinalOutputs -CsvRowsList $csvRows -AllResultsList $allResults -CsvPath $csvPath -JsonPath $jsonPath -FinalResultObject $final -OutDir ([string]$effective['OutDir']) -Timestamp $ts -StartedUtc $startedUtc.ToString('o') -CompletedUtc $completedUtc.ToString('o') -ElapsedSeconds ([math]::Round($stopwatch.Elapsed.TotalSeconds, 1)) -Iperf3Version $caps.VersionText -ThresholdMinThroughputMbps $effective['ThresholdMinThroughputMbps'] -ThresholdMaxLossPct $effective['ThresholdMaxLossPct'] -ThresholdMaxJitterMs $effective['ThresholdMaxJitterMs'] @interruptionParams
+      $finalize = Write-FinalOutputs -CsvRowsList $csvRows -AllResultsList $allResults -CsvPath $csvPath -JsonPath $jsonPath -FinalResultObject $final -OutDir $outDirPath -Timestamp $ts -StartedUtc $startedUtc.ToString('o') -CompletedUtc $completedUtc.ToString('o') -ElapsedSeconds ([math]::Round($stopwatch.Elapsed.TotalSeconds, 1)) -Iperf3Version $caps.VersionText -ThresholdMinThroughputMbps $effective['ThresholdMinThroughputMbps'] -ThresholdMaxLossPct $effective['ThresholdMaxLossPct'] -ThresholdMaxJitterMs $effective['ThresholdMaxJitterMs'] @interruptionParams
     }
     catch {
       # Report the original failure when the partial write also fails.

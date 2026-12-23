@@ -24,50 +24,18 @@ pub fn add_plan_warnings(plan: &mut Value, warnings: Vec<String>) {
         plan["warnings"] = json!(warnings);
     }
 }
-fn has_explicit_hosts(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => map.iter().any(|(key, value)| {
-            (matches!(
-                key.to_ascii_lowercase().as_str(),
-                "hosts_ipv4" | "hosts_ipv6" | "hostsipv4" | "hostsipv6"
-            ) && value.as_array().is_some_and(|hosts| !hosts.is_empty()))
-                || has_explicit_hosts(value)
-        }),
-        Value::Array(items) => items.iter().any(has_explicit_hosts),
-        _ => false,
-    }
-}
-/// Hosts given in the request: host lists anywhere, or a path `target` (`--target`).
-fn explicit_hosts(request: &Value) -> bool {
-    let Some(layers) = request.get("layers") else {
-        return false;
+/// The IP versions this request probes on built-in hosts. An invalid request has
+/// none: planning it reports why.
+fn on_built_in_hosts(request: &Value) -> Vec<&'static str> {
+    let families = || {
+        let request = crate::request::request(request)?;
+        let Some(layers) = crate::application::path_layers(&request)? else {
+            return Ok(Vec::new());
+        };
+        let trace = request.capability == crate::request::Capability::PathTrace;
+        crate::path_config::families_on_built_in_hosts(&layers, trace)
     };
-    let workflow = request.get("capability").and_then(Value::as_str) == Some("workflow");
-    has_explicit_hosts(layers)
-        || layers.as_array().into_iter().flatten().any(|layer| {
-            let path = if workflow {
-                layer.as_object().and_then(|sections| {
-                    sections
-                        .iter()
-                        .find(|(name, _)| name.eq_ignore_ascii_case("path"))
-                        .map(|(_, path)| path)
-                })
-            } else {
-                Some(layer)
-            };
-            path.and_then(|path| path.get("target"))
-                .is_some_and(Value::is_string)
-        })
-}
-/// Path capabilities and the workflows with a path step probe hosts; the others never do.
-fn uses_hosts(request: &Value) -> bool {
-    match request.get("capability").and_then(Value::as_str) {
-        Some("workflow") => matches!(
-            request.get("workflow").and_then(Value::as_str),
-            Some("triage" | "path" | "baseline")
-        ),
-        _ => true,
-    }
+    families().unwrap_or_else(|_: Error| Vec::new())
 }
 /// Strips a trailing `# comment`; `#` only starts one at line start or after whitespace.
 fn strip_comment(line: &str) -> &str {
@@ -100,16 +68,17 @@ fn with_hosts_file(
                 path.display()
             )));
         }
-        let mut warnings = Vec::new();
-        if uses_hosts(request) && !explicit_hosts(request) {
+        let families = on_built_in_hosts(request);
+        let warning = (!families.is_empty()).then(|| {
             let cwd = std::env::current_dir()
                 .map(|dir| dir.display().to_string())
                 .unwrap_or_else(|_| "the working directory".into());
-            warnings.push(format!(
-                "No config/hosts.conf in {cwd}; using built-in default hosts"
-            ));
-        }
-        return Ok((request.clone(), warnings));
+            format!(
+                "No config/hosts.conf in {cwd}; using built-in default hosts for {}",
+                families.join(" and ")
+            )
+        });
+        return Ok((request.clone(), warning.into_iter().collect()));
     }
     let bytes = lantern_platform::read_bounded(path, 64 * 1024)?;
     let text = std::str::from_utf8(&bytes)
@@ -130,13 +99,6 @@ fn with_hosts_file(
             _ => {}
         }
     }
-    let mut warnings = Vec::new();
-    if hosts4.is_empty() && hosts6.is_empty() && uses_hosts(request) && !explicit_hosts(request) {
-        warnings.push(format!(
-            "{} lists no ipv4=/ipv6= hosts; using built-in default hosts",
-            path.display()
-        ));
-    }
     let mut hosts = serde_json::Map::new();
     if !hosts4.is_empty() {
         hosts.insert("hosts_ipv4".into(), json!(hosts4));
@@ -155,11 +117,67 @@ fn with_hosts_file(
         .and_then(Value::as_array_mut)
         .ok_or_else(|| Error::validation("Request layers must be an array"))?
         .insert(0, layer);
-    Ok((prepared, warnings))
+    let families = on_built_in_hosts(&prepared);
+    let warning = (!families.is_empty()).then(|| {
+        format!(
+            "{} lists no {}= hosts; using built-in default hosts for {}",
+            path.display(),
+            families.join("=/").to_ascii_lowercase(),
+            families.join(" and ")
+        )
+    });
+    Ok((prepared, warning.into_iter().collect()))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn falling_back_to_built_in_hosts_is_always_reported() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let path = root.join("hosts.conf");
+        std::fs::write(&path, "ipv4=192.0.2.10\n").unwrap();
+        let warnings = |request: Value| with_hosts_file(&request, None, &path).unwrap().1;
+        let basic = warnings(json!({"capability":"path_basic","layers":[{}]}));
+        assert_eq!(basic.len(), 1);
+        assert!(basic[0].contains("for IPv6"), "{basic:?}");
+        let ipv4 = json!({"capability":"path_basic","layers":[{"protocols":["IPv4"]}]});
+        assert!(warnings(ipv4).is_empty());
+
+        let missing = root.join("missing.conf");
+        let warnings = |request: Value| with_hosts_file(&request, None, &missing).unwrap().1;
+        assert_eq!(
+            warnings(json!({"capability":"workflow","layers":[]})).len(),
+            1
+        );
+        let target = json!({"capability":"workflow","workflow":"path","layers":[{"target":"h"}]});
+        assert!(warnings(target).is_empty());
+    }
+    #[test]
+    fn built_in_hosts_are_reported_for_exactly_the_families_probed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().canonicalize().unwrap().join("hosts.conf");
+        std::fs::write(&path, "ipv4=192.0.2.10\n").unwrap();
+        let warnings = |capability: &str, layer: Value| {
+            let request = json!({"capability":capability,"layers":[layer]});
+            with_hosts_file(&request, None, &path).unwrap().1
+        };
+        // The other family still goes to built-in hosts.
+        let own = warnings("path_basic", json!({"hosts_ipv4":["192.0.2.1"]}));
+        assert_eq!(own.len(), 1);
+        assert!(own[0].ends_with("for IPv6"), "{own:?}");
+        for (capability, layer) in [
+            ("path_trace", json!({"types":["ICMP4"]})),
+            ("path_basic", json!({"hosts_ipv6":[]})),
+            (
+                "path_basic",
+                json!({"schema_version":1,"capability":"path_basic","parameters":{"target":"h"}}),
+            ),
+        ] {
+            let found = warnings(capability, layer);
+            assert!(found.is_empty(), "{found:?}");
+        }
+    }
     #[test]
     fn host_defaults_are_snapshotted_and_explicit_hosts_win() {
         let directory = tempfile::tempdir().unwrap();
@@ -187,7 +205,7 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("No config/hosts.conf in"));
         assert!(warnings[0].contains("using built-in default hosts"));
-        let explicit = json!({"capability":"path_trace","layers":[{"hosts_ipv4":["a.invalid"]}]});
+        let explicit = json!({"capability":"path_trace","layers":[{"hosts_ipv4":["a.invalid"],"hosts_ipv6":[]}]});
         assert!(
             with_hosts_file(&explicit, None, &path)
                 .unwrap()
@@ -230,7 +248,8 @@ mod tests {
         let missing_default = root.join("missing.conf");
         let (prepared, warnings) =
             with_hosts_file(&request, Some(&chosen), &missing_default).unwrap();
-        assert!(warnings.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("chosen.conf lists no ipv6= hosts"));
         assert_eq!(prepared["layers"][0]["hosts_ipv4"], json!(["env.invalid"]));
         let absent = root.join("absent.conf");
         let error = with_hosts_file(&request, Some(&absent), &missing_default).unwrap_err();

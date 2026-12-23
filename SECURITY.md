@@ -1,8 +1,9 @@
 # Security
 
 Network Lantern runs local diagnostic commands and can modify Windows network
-configuration. It does not expose a network service or an authentication
-endpoint.
+configuration. It does not expose a network service. The Rust application can
+use a privileged local helper, which authenticates its callers; see
+[Privileged helper](#privileged-helper).
 
 ## Reporting a vulnerability
 
@@ -37,9 +38,9 @@ can replace, redirect, or populate.
 
 ## Trust model
 
-Network Lantern has no application authentication or authorization layer. The
-operating-system identity, elevation state, target authorization, and local
-filesystem permissions govern its effects.
+Apart from the privileged helper, Network Lantern has no application
+authentication or authorization layer. The operating-system identity, elevation
+state, target authorization, and local filesystem permissions govern its effects.
 
 Treat the source checkout, configuration and profile files, output roots, backup
 namespaces, and executable search path as trusted control inputs. Review an
@@ -50,6 +51,27 @@ authorize the selected targets or requested tuning action.
 Elevated tuning imports code from the current checkout and invokes local native
 tools. Run Backup, Apply, or Restore only from a trusted checkout, with a trusted
 executable search path and an independent recovery method.
+
+## Privileged helper
+
+The Rust CLI and desktop work without the helper. Once it is registered, a small
+service with system rights runs path probes, the throughput preflight, DSCP
+measurements on Windows, and Windows tuning.
+
+- It is reachable only on the local machine: through a named pipe on Windows, a
+  Unix socket on Linux, and XPC on macOS.
+- It serves the user who registered it (on macOS, each user with a credential)
+  and checks the caller's operating-system identity. macOS also requires a code
+  signature from the same developer team.
+- Every request is signed with a per-user key, carries the hash of the reviewed
+  operation, and is accepted once.
+- The key lies in `%ProgramData%\NetworkLanternHelper\clients`,
+  `/var/lib/network-lantern/clients`, or
+  `/Library/Application Support/NetworkLantern/clients`. Any process of the same
+  user can read it.
+
+`--dry-run` contacts neither the helper nor the network and writes nothing. None of
+these boundaries has been tested on a real Windows or Linux host yet.
 
 ## Execution boundaries
 

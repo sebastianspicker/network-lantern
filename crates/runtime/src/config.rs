@@ -103,8 +103,16 @@ pub fn legacy_throughput(input: &Value) -> Result<Value> {
 fn parse_window(value: &Value) -> Result<u64> {
     parse_quantity(value, 1024)
 }
+/// A legacy UDP rate. The PowerShell tool reads a value without a suffix as Mbit/s.
 fn parse_rate(value: &Value) -> Result<u64> {
-    parse_quantity(value, 1000)
+    let text = match value {
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.trim().to_owned(),
+        _ => return Err(Error::validation("Expected rate/size string")),
+    };
+    let megabits = text.ends_with(|c: char| c.is_ascii_digit());
+    let text = if megabits { text + "M" } else { text };
+    parse_quantity(&Value::from(text), 1000)
 }
 fn parse_quantity(value: &Value, base: u64) -> Result<u64> {
     if let Some(n) = value.as_u64() {
@@ -121,6 +129,7 @@ fn parse_quantity(value: &Value, base: u64) -> Result<u64> {
         _ => (text, 1),
     };
     let number: f64 = digits
+        .trim_end()
         .parse()
         .map_err(|_| Error::validation("Invalid rate or size"))?;
     let scaled = number * multiplier as f64;
@@ -133,6 +142,16 @@ fn parse_quantity(value: &Value, base: u64) -> Result<u64> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn legacy_rates_without_a_suffix_are_megabits() {
+        let rates = json!({"UdpStart":"10","UdpMax":"1G","UdpStep":" 5 M ","udp_step_bps":7});
+        let value = legacy_throughput(&rates).unwrap();
+        assert_eq!(value["udp_start_bps"], 10_000_000);
+        assert_eq!(value["udp_max_bps"], 1_000_000_000);
+        assert_eq!(value["udp_step_bps"], 7);
+        let step = legacy_throughput(&json!({"UdpStep":"5 M"})).unwrap();
+        assert_eq!(step["udp_step_bps"], 5_000_000);
+    }
     #[test]
     fn precedence_zero_repetitions_warnings() {
         let (value, warnings) = merge_layers(

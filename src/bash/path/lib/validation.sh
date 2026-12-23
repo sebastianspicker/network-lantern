@@ -17,6 +17,7 @@ parse_csv_to_array() {
   PARSED_CSV_ITEMS=()
 
   [[ -n "$csv" ]] || die "$opt_name requires a non-empty CSV argument"
+  [[ "$csv" != *$'\n'* ]] || die "$opt_name must be a single comma-separated line"
   if [[ "$csv" == ,* || "$csv" == *, || "$csv" == *,,* ]]; then
     die "$opt_name contains malformed CSV separators"
   fi

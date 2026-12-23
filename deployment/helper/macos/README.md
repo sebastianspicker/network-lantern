@@ -17,8 +17,8 @@ registration, or privileged operation. The daemon plist belongs in
 
 Distribution must sign the helper with its helper identifier, the CLI with its CLI
 identifier, and the app with its app identifier, all using the same Developer ID
-team. Sign nested executables before the enclosing bundle. Release signing and
-notarization are separate from the local build. An unsigned or ad-hoc build
+team. Sign nested executables before the enclosing bundle. An app that contains a
+LaunchDaemon must also be notarized; the local build does neither. An unsigned or ad-hoc build
 reports helper unavailability and cannot satisfy this authorization boundary.
 
 The application's explicit Register helper action calls SMAppService. macOS may
@@ -29,9 +29,10 @@ root-owned `/Library/Application Support/NetworkLantern/clients`. Credentials ar
 never accepted from request paths. Every operation carries a reviewed-operation
 hash, run ID, expiring authenticated frame, and replay nonce.
 
-Remove helper refuses an active operation and reserves a short removal window
-before calling SMAppService unregister. It does not delete saved diagnostics or
-recovery data. A client disconnect cancels its diagnostic work. Status requires an
+Remove helper refuses an active operation and accepts no new one while it calls
+SMAppService unregister. It does not delete saved diagnostics or recovery data, and
+unlike on Linux and Windows the key in `clients` stays. After an update that
+changes the helper, remove and register it again. A client disconnect cancels its diagnostic work. Status requires an
 authenticated XPC response before it reports the service reachable.
 
 Operational acceptance requires a properly signed bundle, system approval, and

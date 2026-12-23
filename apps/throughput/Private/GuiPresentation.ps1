@@ -208,6 +208,11 @@ function Get-GuiProfileValueOrDefault {
     [AllowNull()][object]$Default
   )
 
+  # EffectiveParameters is a hashtable, whose keys are not PSObject properties.
+  if ($Parameters -is [System.Collections.IDictionary]) {
+    if (-not $Parameters.Contains($Name) -or $null -eq $Parameters[$Name]) { return $Default }
+    return $Parameters[$Name]
+  }
   $property = $Parameters.PSObject.Properties[$Name]
   if (-not $property -or $null -eq $property.Value) { return $Default }
   return $property.Value
@@ -224,7 +229,7 @@ function Get-GuiRunSummaryModel {
   $status = [string]$Summary.Status
   $counts = $Summary.Counts
   $detail = if ($counts) {
-    '{0} total | {1} passed | {2} failed' -f [int]$counts.Total, [int]$counts.Passed, [int]$counts.Failed
+    '{0} total | {1} passed | {2} failed' -f [int]$counts.Total, [int]$counts.Succeeded, [int]$counts.Failed
   }
   else { 'Open the generated artifacts below for full details.' }
   $tone = if ($status -eq 'Success') { 'Success' } elseif ($status -match 'Fail|Error') { 'Error' } else { 'Warning' }

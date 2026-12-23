@@ -37,7 +37,12 @@ function Invoke-NativeToolWithTimeout {
     $null = $process.Start()
     $stdoutTask = $process.StandardOutput.ReadToEndAsync()
     $stderrTask = $process.StandardError.ReadToEndAsync()
-    $exited = $process.WaitForExit($TimeoutSec * 1000)
+    # Wait in short slices so that Ctrl+C can stop the pipeline.
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $exited = $false
+    while (-not $exited -and $stopwatch.Elapsed.TotalSeconds -lt $TimeoutSec) {
+      $exited = $process.WaitForExit(200)
+    }
     if (-not $exited) {
       try { $process.Kill($true) } catch { Write-Verbose "Kill failed: $($_.Exception.Message)" }
       $null = $process.WaitForExit(5000)
@@ -55,8 +60,22 @@ function Invoke-NativeToolWithTimeout {
       TimeoutSec = $TimeoutSec
     }
   } finally {
+    try { if (-not $process.HasExited) { $process.Kill($true) } } catch { Write-Verbose "Kill failed: $($_.Exception.Message)" }
     $process.Dispose()
   }
+}
+
+function Get-NativeSystemToolPath {
+  <#
+  .SYNOPSIS
+    Return the full System32 path of a built-in tool, so it is never started from the current directory.
+  #>
+  param([Parameter(Mandatory)][ValidateSet('PING', 'TRACERT', 'PATHPING')][string]$Name)
+
+  $systemDirectory = [System.Environment]::SystemDirectory
+  # Empty outside Windows, where live runs are refused.
+  if ([string]::IsNullOrEmpty($systemDirectory)) { return $Name.ToLowerInvariant() }
+  return Join-Path -Path $systemDirectory -ChildPath "$Name.EXE"
 }
 
 function Get-NativeToolTimeoutSec {

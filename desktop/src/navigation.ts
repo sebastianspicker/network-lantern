@@ -2,7 +2,7 @@ import { $, control } from './dom';
 import { invalidateStatus } from './library';
 import { invalidatePreview, syncPathOptions, updateAvailability } from './measurement';
 import { flowEntry, isLibraryFlow, visibleFieldsets, type Flow } from './model';
-import { invalidateProfileEditor, loadProfiles } from './profiles';
+import { discardPendingSave, invalidateProfileEditor, loadProfiles } from './profiles';
 import { invalidateReport, loadRuns } from './reports';
 import { state } from './state';
 
@@ -16,9 +16,9 @@ function invalidateLibraryWork() {
 
 export function navigate(next: Flow) {
   invalidateLibraryWork();
+  if (state.flow === 'profiles' && next !== 'profiles') discardPendingSave();
   if (!isLibraryFlow(state.flow)) state.previousFlow = state.flow;
   state.flow = next;
-  state.loadedWorkflowEnvelope = false;
   invalidatePreview();
   document.querySelectorAll<HTMLButtonElement>('[data-flow]').forEach(button => {
     button.setAttribute('aria-current', button.dataset.flow === next ? 'page' : 'false');
@@ -35,9 +35,6 @@ export function navigate(next: Flow) {
   }
   $('engine-fields').hidden = next !== 'path';
   syncPathOptions();
-  control('target').required = false;
-  $('plan-summary').replaceChildren();
-  $('plan-details').hidden = true;
   $('plan-error').textContent = '';
   updateAvailability();
   if (next === 'profiles') void loadProfiles();

@@ -22,7 +22,7 @@ param(
   [ValidateRange(0, 63)]
   [sbyte]$Dscp = 46,
 
-  [uint16[]]$UdpPorts = @(),
+  [string[]]$UdpPorts = @(),
 
   [switch]$IncludeAppPolicies,
 
@@ -46,6 +46,25 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $manifestPath = Join-Path $repoRoot 'src/powershell/windows-tuning/NetworkLantern.WindowsTuning/NetworkLantern.WindowsTuning.psd1'
 Import-Module -Name $manifestPath -Force
+
+if ($PSBoundParameters.ContainsKey('UdpPorts')) {
+  $PSBoundParameters['UdpPorts'] = [uint16[]]@(
+    foreach ($entry in $UdpPorts) {
+      foreach ($item in $entry.Split(',')) {
+        $text = $item.Trim()
+        if ($text -notmatch '^\d{1,5}$' -or [int]$text -lt 1 -or [int]$text -gt 65535) {
+          throw "UdpPorts must contain port numbers between 1 and 65535: '$text'"
+        }
+        [uint16]$text
+      }
+    }
+  )
+}
+
+if ($PSBoundParameters.ContainsKey('AppPaths')) {
+  # Paths may contain commas, so split only where another drive path follows.
+  $PSBoundParameters['AppPaths'] = [string[]]@($AppPaths | ForEach-Object { $_ -split ',(?=\s*[A-Za-z]:[\\/])' } | ForEach-Object { $_.Trim() })
+}
 
 $callerRequestedPassThru = [bool]$PassThru
 $PSBoundParameters['PassThru'] = $true

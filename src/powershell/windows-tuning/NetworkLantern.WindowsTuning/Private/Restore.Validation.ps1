@@ -127,16 +127,13 @@ function Test-NetworkTuningNicAdvancedBackupArtifact {
   if ($rows.Count -lt 1 -or $rows.Count -gt $script:NetworkTuningMaxBackupRows) {
     return [pscustomobject]@{ IsValid = $false; Message = 'NIC advanced backup has an invalid row count.' }
   }
-  try { $physicalAdapters = @(Get-NetworkTuningCurrentPhysicalAdapterName) } catch {
-    return [pscustomobject]@{ IsValid = $false; Message = 'Could not enumerate current physical network adapters.' }
-  }
+  # Whether the adapter and property still exist is decided per row during Restore.
   foreach ($row in $rows) {
     if (-not (Test-NetworkTuningStrictPropertySet -Item $row -Names @('Adapter', 'DisplayName', 'RegistryKeyword', 'DisplayValue', 'RegistryValue'))) {
       return [pscustomobject]@{ IsValid = $false; Message = 'NIC advanced backup has unknown or missing CSV fields.' }
     }
-    $adapter = [string]$row.Adapter
-    if ([string]::IsNullOrWhiteSpace($adapter) -or $adapter -notin $physicalAdapters) {
-      return [pscustomobject]@{ IsValid = $false; Message = 'NIC advanced backup references a missing or non-physical adapter.' }
+    if ([string]::IsNullOrWhiteSpace([string]$row.Adapter)) {
+      return [pscustomobject]@{ IsValid = $false; Message = 'NIC advanced backup has a row without an adapter name.' }
     }
     $hasKeyword = -not [string]::IsNullOrWhiteSpace([string]$row.RegistryKeyword)
     $hasDisplayName = -not [string]::IsNullOrWhiteSpace([string]$row.DisplayName)
@@ -144,17 +141,6 @@ function Test-NetworkTuningNicAdvancedBackupArtifact {
         ($hasKeyword -and [string]::IsNullOrWhiteSpace([string]$row.RegistryValue)) -or
         ($hasDisplayName -and [string]::IsNullOrWhiteSpace([string]$row.DisplayValue))) {
       return [pscustomobject]@{ IsValid = $false; Message = 'NIC advanced backup row must identify one known property and a value.' }
-    }
-    try { $currentProperties = @(Get-NetAdapterAdvancedProperty -Name $adapter -ErrorAction Stop) } catch {
-      return [pscustomobject]@{ IsValid = $false; Message = 'Could not enumerate current NIC advanced properties.' }
-    }
-    $isKnown = if ($hasKeyword) {
-      @($currentProperties | Where-Object { [string]$_.RegistryKeyword -ceq [string]$row.RegistryKeyword }).Count -gt 0
-    } else {
-      @($currentProperties | Where-Object { [string]$_.DisplayName -ceq [string]$row.DisplayName }).Count -gt 0
-    }
-    if (-not $isKnown) {
-      return [pscustomobject]@{ IsValid = $false; Message = 'NIC advanced backup references a property not present on the current adapter.' }
     }
   }
   return [pscustomobject]@{ IsValid = $true; Message = '' }
@@ -171,15 +157,12 @@ function Test-NetworkTuningRscBackupArtifact {
   if ($rows.Count -lt 1 -or $rows.Count -gt 64) {
     return [pscustomobject]@{ IsValid = $false; Message = 'RSC backup has an invalid row count.' }
   }
-  try { $physicalAdapters = @(Get-NetworkTuningCurrentPhysicalAdapterName) } catch {
-    return [pscustomobject]@{ IsValid = $false; Message = 'Could not enumerate current physical network adapters.' }
-  }
   foreach ($row in $rows) {
     if (-not (Test-NetworkTuningStrictPropertySet -Item $row -Names @('Name', 'IPv4Enabled', 'IPv6Enabled'))) {
       return [pscustomobject]@{ IsValid = $false; Message = 'RSC backup has unknown or missing CSV fields.' }
     }
-    if ([string]::IsNullOrWhiteSpace([string]$row.Name) -or [string]$row.Name -notin $physicalAdapters) {
-      return [pscustomobject]@{ IsValid = $false; Message = 'RSC backup references a missing or non-physical adapter.' }
+    if ([string]::IsNullOrWhiteSpace([string]$row.Name)) {
+      return [pscustomobject]@{ IsValid = $false; Message = 'RSC backup has a row without an adapter name.' }
     }
     if ([string]$row.IPv4Enabled -cnotin @('True', 'False') -or [string]$row.IPv6Enabled -cnotin @('True', 'False')) {
       return [pscustomobject]@{ IsValid = $false; Message = 'RSC backup booleans must be exactly True or False.' }

@@ -50,7 +50,9 @@ function Invoke-NetworkPathTuning {
   if (-not $PSBoundParameters.ContainsKey('BackupFolder') -and $Action -eq 'Restore') {
     $newManifestPath = Join-Path -Path $script:NetworkTuningDefaultBackupFolder -ChildPath $script:NetworkTuningBackupFileManifest
     $legacyManifestPath = Join-Path -Path $script:NetworkTuningLegacyDefaultBackupFolder -ChildPath $script:NetworkTuningBackupFileManifest
-    if (-not (Test-Path -LiteralPath $newManifestPath -PathType Leaf) -and
+    # An unreadable current folder may hold a backup, so it must not be bypassed for the legacy one.
+    if (-not (Test-NetworkTuningBackupFolderUnreadable -Path $script:NetworkTuningDefaultBackupFolder) -and
+        -not (Test-Path -LiteralPath $newManifestPath -PathType Leaf) -and
         (Test-Path -LiteralPath $legacyManifestPath -PathType Leaf)) {
       $BackupFolder = $script:NetworkTuningLegacyDefaultBackupFolder
     }
@@ -60,7 +62,13 @@ function Invoke-NetworkPathTuning {
     throw 'BackupFolder must not be empty.'
   }
 
-  if ($Action -in @('Apply', 'Backup', 'Restore') -and -not $AllowUnsafeBackupFolder -and (Test-NetworkTuningUnsafeBackupFolder -Path $BackupFolder)) {
+  if ($Action -in @('Apply', 'Backup', 'Restore') -and ($isWindowsRuntime -or $BackupFolder -notmatch '^[A-Za-z]:')) {
+    # .NET file APIs use the process directory, not the current location: resolve once through the provider.
+    $BackupFolder = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($BackupFolder)
+  }
+
+  if ($Action -in @('Apply', 'Backup', 'Restore') -and -not $AllowUnsafeBackupFolder -and
+      (Test-NetworkTuningUnsafeBackupFolder -Path $BackupFolder)) {
     throw 'BackupFolder appears unsafe because it points to a sensitive system directory. Use -AllowUnsafeBackupFolder to override intentionally.'
   }
 
@@ -194,6 +202,19 @@ function Invoke-NetworkPathTuning {
       Timestamp       = Get-Date
     }
   } else {
+    # Reject input the backup format cannot record, so Apply never creates a policy Restore cannot handle.
+    if (@($normalizedPorts | Where-Object { $_ -lt 1 }).Count -gt 0) {
+      throw 'Refusing to apply tuning because UDP ports must be between 1 and 65535.'
+    }
+    if ($IncludeAppPolicies) {
+      foreach ($path in $normalizedApps) {
+        if (-not (Test-NetworkTuningLocalExecutablePath -Path $path)) {
+          throw "Refusing to apply tuning because the application path is not an absolute local .exe path: $path"
+        }
+      }
+    }
+    $effectivePowerPlan = if ($PowerPlan -eq 'None' -and $TuningProfile -eq 'Measured') { 'HighPerformance' } else { $PowerPlan }
+
     # Keep the oldest verified backup so a repeated Apply cannot replace the original state;
     # only an explicit -Action Backup replaces it.
     $existingBackup = if ($DryRun) { $null } else { Read-NetworkTuningBackupManifest -BackupFolder $BackupFolder }
@@ -218,12 +239,21 @@ function Invoke-NetworkPathTuning {
     if (-not $DryRun) {
       $backupVerification = Read-NetworkTuningBackupManifest -BackupFolder $BackupFolder
       if ($backupStatus -ne 'OK' -or $backupVerification.Status -ne 'OK') {
-        $verificationMessage = if ([string]::IsNullOrWhiteSpace($backupVerification.Message)) {
+        $verificationMessage = if ($backupVerification.Status -eq 'Missing' -or [string]::IsNullOrWhiteSpace($backupVerification.Message)) {
           'Backup verification did not complete successfully.'
         } else {
           $backupVerification.Message
         }
         throw "Refusing to apply tuning because the backup was not verified: $verificationMessage"
+      }
+
+      # Neither component is ever legitimately empty, so false means it was not backed up.
+      $verifiedComponents = $backupVerification.Manifest['Components']
+      if (-not [bool]$verifiedComponents['QosPolicies']) {
+        throw "Refusing to apply tuning because the backup at $BackupFolder holds no QoS policy state. Run -Action Backup to replace it."
+      }
+      if ($effectivePowerPlan -ne 'None' -and -not [bool]$verifiedComponents['PowerPlan']) {
+        throw "Refusing to apply tuning because the backup at $BackupFolder holds no power plan state. Run -Action Backup to replace it."
       }
     }
 
@@ -231,7 +261,6 @@ function Invoke-NetworkPathTuning {
     # (a kept pre-schema-4 backup cannot).
     $nlaRestorable = $true
     if (-not $DryRun) {
-      $verifiedComponents = $backupVerification.Manifest['Components']
       $nlaRestorable = ($verifiedComponents -is [System.Collections.IDictionary]) -and $verifiedComponents.Contains('TcpipQos') -and [bool]$verifiedComponents['TcpipQos']
     }
 
@@ -314,7 +343,6 @@ function Invoke-NetworkPathTuning {
       $components['NicPowerSaving'] = 'Skipped'
     }
 
-    $effectivePowerPlan = if ($PowerPlan -eq 'None' -and $TuningProfile -eq 'Measured') { 'HighPerformance' } else { $PowerPlan }
     if ($effectivePowerPlan -ne 'None') {
       try {
         $powerPlanResult = Set-NetworkTuningPowerPlan -PowerPlan $effectivePowerPlan -DryRun:$DryRun -Confirm:$false

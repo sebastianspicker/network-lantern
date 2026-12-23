@@ -42,6 +42,8 @@ const UDP_BLOCK_SIZE_V4: usize = 1_460;
 // within a 1500-byte MTU without fragmentation.
 const UDP_BLOCK_SIZE_V6: usize = 1_440;
 pub(crate) const MAX_CLIENT_TIMEOUT_MS: u64 = 300_000;
+/// How long a new test waits for a server that is still finishing the last one.
+const SERVER_RESTART_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct Iperf3Client {
@@ -135,48 +137,25 @@ impl Iperf3Client {
     ) -> Result<TestResult> {
         validate_spec(spec)?;
         let started = Instant::now();
+        // 128 bidirectional streams need more descriptors than macOS allows by default.
+        lantern_path_io::clamp_to_descriptor_limit(1);
         let addresses = self.resolve(spec, cancellation).await?;
-        let mut connected = None;
-        let mut last_error = None;
-        for address in addresses {
+        let cookie = random_cookie();
+        let give_up = Instant::now() + SERVER_RESTART_GRACE;
+        let (address, mut control) = loop {
             match self
-                .connect_tcp(address, 0, None, cancellation, "control connection")
+                .open_control(spec, &addresses, &cookie, cancellation)
                 .await
             {
-                Ok((stream, ..)) => {
-                    connected = Some((address, stream));
-                    break;
+                Err(error) if error.server_restarting() && Instant::now() < give_up => {
+                    log::debug!("iperf3 server is not ready yet: {error}");
+                    Self::retry_backoff(cancellation, 100).await?;
                 }
-                Err(ThroughputError::Cancelled) => return Err(ThroughputError::Cancelled),
-                Err(error) => {
-                    log::debug!("control connection to {address} failed: {error}");
-                    last_error = Some(error);
-                }
+                result => break result?,
             }
-        }
-        let Some((address, mut control)) = connected else {
-            return Err(last_error.unwrap_or_else(|| {
-                ThroughputError::Validation(format!(
-                    "target '{}' has no address matching {:?}",
-                    spec.target, spec.ip_version
-                ))
-            }));
         };
         let udp_block_size = udp_block_size(address);
         let mut notes = Vec::new();
-        control
-            .set_nodelay(true)
-            .map_err(|error| ThroughputError::io("control socket setup", error))?;
-        let cookie = random_cookie();
-        self.phase(cancellation, "control cookie", async {
-            control
-                .write_all(&cookie)
-                .await
-                .map_err(|error| ThroughputError::io("control cookie", error))
-        })
-        .await?;
-        self.expect_state(&mut control, PARAM_EXCHANGE, cancellation)
-            .await?;
         let parameters = parameters(spec, udp_block_size);
         self.write_json(&mut control, &parameters, cancellation)
             .await?;
@@ -191,9 +170,22 @@ impl Iperf3Client {
         self.expect_state(&mut control, TEST_RUNNING, cancellation)
             .await?;
 
-        let data_result = self
-            .run_data(spec, &mut streams, udp_block_size, cancellation)
-            .await;
+        let mut data_result = tokio::select! {
+            biased;
+            error = self.server_interruption(&mut control, cancellation) => Err(error),
+            result = self.run_data(spec, &mut streams, udp_block_size, cancellation) => result,
+        };
+        // The server's own explanation, if any, arrives right after its reset.
+        if matches!(data_result, Err(ThroughputError::Io { .. }))
+            && let Ok(error) = tokio::time::timeout(
+                Duration::from_millis(100),
+                self.server_interruption(&mut control, cancellation),
+            )
+            .await
+            && !matches!(error, ThroughputError::Io { .. })
+        {
+            data_result = Err(error);
+        }
         if data_result.is_err() {
             let _ = tokio::time::timeout(
                 Duration::from_millis(100),
@@ -237,17 +229,87 @@ impl Iperf3Client {
         })
         .await?;
 
-        let result = build_result(
-            spec.clone(),
-            attempt,
-            started.elapsed(),
-            outcomes,
-            server_result,
-        )?;
-        for note in notes {
-            log::debug!("{note}");
+        let elapsed = started.elapsed();
+        // The server closes this connection once it is done with the test. Waiting
+        // for that keeps the next test from meeting a server that is not ready.
+        let mut rest = [0_u8; 64];
+        tokio::select! {
+            _ = cancellation.cancelled() => {}
+            _ = tokio::time::timeout(Duration::from_secs(1), async {
+                while control.read(&mut rest).await.is_ok_and(|count| count > 0) {}
+            }) => {}
         }
+
+        let mut result = build_result(spec.clone(), attempt, elapsed, outcomes, server_result)?;
+        result.unavailable_metrics.extend(notes);
         Ok(result)
+    }
+
+    /// Connect, identify this test and wait until the server accepts it.
+    async fn open_control(
+        &self,
+        spec: &TestSpec,
+        addresses: &[SocketAddr],
+        cookie: &[u8; COOKIE_SIZE],
+        cancellation: &CancellationToken,
+    ) -> Result<(SocketAddr, TcpStream)> {
+        let mut connected = None;
+        let mut last_error = None;
+        for &address in addresses {
+            match self
+                .connect_tcp(address, 0, None, cancellation, "control connection")
+                .await
+            {
+                Ok((stream, ..)) => {
+                    connected = Some((address, stream));
+                    break;
+                }
+                Err(ThroughputError::Cancelled) => return Err(ThroughputError::Cancelled),
+                Err(error) => {
+                    log::debug!("control connection to {address} failed: {error}");
+                    last_error = Some(error);
+                }
+            }
+        }
+        let Some((address, mut control)) = connected else {
+            return Err(last_error.unwrap_or_else(|| {
+                ThroughputError::Validation(format!(
+                    "target '{}' has no address matching {:?}",
+                    spec.target, spec.ip_version
+                ))
+            }));
+        };
+        control
+            .set_nodelay(true)
+            .map_err(|error| ThroughputError::io("control socket setup", error))?;
+        self.phase(cancellation, "control cookie", async {
+            control
+                .write_all(cookie)
+                .await
+                .map_err(|error| ThroughputError::io("control cookie", error))
+        })
+        .await?;
+        self.expect_state(&mut control, PARAM_EXCHANGE, cancellation)
+            .await?;
+        Ok((address, control))
+    }
+
+    /// Resolves once the server speaks or disconnects during the data phase,
+    /// when it normally stays silent.
+    async fn server_interruption(
+        &self,
+        control: &mut TcpStream,
+        cancellation: &CancellationToken,
+    ) -> ThroughputError {
+        let mut byte = [0_u8; 1];
+        match control.read_exact(&mut byte).await {
+            Ok(_) => self
+                .check_state(control, byte[0] as i8, TEST_END, cancellation)
+                .await
+                .err()
+                .unwrap_or(ThroughputError::ServerTerminated),
+            Err(error) => ThroughputError::io("control connection", error),
+        }
     }
 
     async fn resolve(
@@ -304,7 +366,7 @@ impl Iperf3Client {
             };
             result.map_err(|error| ThroughputError::io("DSCP socket setup", error))?;
         }
-        let mut window_note = None;
+        let mut note = None;
         if let Some(size) = window {
             socket
                 .set_send_buffer_size(size)
@@ -313,9 +375,7 @@ impl Iperf3Client {
                 .set_recv_buffer_size(size)
                 .map_err(|error| ThroughputError::io("TCP window setup", error))?;
             if let (Ok(send), Ok(recv)) = (socket.send_buffer_size(), socket.recv_buffer_size()) {
-                window_note = Some(format!(
-                    "Effective TCP window: requested {size} bytes, socket send buffer {send} bytes, receive buffer {recv} bytes"
-                ));
+                note = window_note(size, send, recv);
             }
         }
         tokio::select! {
@@ -328,12 +388,12 @@ impl Iperf3Client {
                             None
                         } else {
                             Some(traffic_class::apply(&stream, tos).map_err(|error| {
-                                ThroughputError::io("Windows qWAVE DSCP setup", error)
+                                ThroughputError::io(crate::error::DSCP_SETUP_PHASE, error)
                             })?)
                         };
                         #[cfg(not(windows))]
                         let traffic_class = None;
-                        Ok((stream, traffic_class, window_note))
+                        Ok((stream, traffic_class, note))
                     },
                     Ok(Err(error)) => Err(ThroughputError::io(phase, error)),
                     Err(_) => Err(ThroughputError::Timeout {
@@ -418,7 +478,7 @@ impl Iperf3Client {
                             None
                         } else {
                             Some(traffic_class::apply(&socket, spec.tos).map_err(|error| {
-                                ThroughputError::io("Windows qWAVE DSCP setup", error)
+                                ThroughputError::io(crate::error::DSCP_SETUP_PHASE, error)
                             })?)
                         };
                         #[cfg(not(windows))]
@@ -599,12 +659,20 @@ impl Iperf3Client {
                 Ok(byte[0] as i8)
             })
             .await?;
+        self.check_state(control, state, expected, cancellation)
+            .await
+    }
+
+    async fn check_state(
+        &self,
+        control: &mut TcpStream,
+        state: i8,
+        expected: i8,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
         match state {
             ACCESS_DENIED => Err(ThroughputError::ServerBusy),
-            SERVER_TERMINATE => Err(ThroughputError::Server {
-                iperf_code: SERVER_TERMINATE.into(),
-                system_code: 0,
-            }),
+            SERVER_TERMINATE => Err(ThroughputError::ServerTerminated),
             SERVER_ERROR => {
                 let mut codes = [0_u8; 8];
                 self.phase(cancellation, "server error", async {
@@ -721,6 +789,25 @@ impl Iperf3Client {
             }
         }
     }
+}
+
+/// A note when the system granted a smaller TCP window than requested, because
+/// the row would otherwise claim a window that was never measured.
+fn window_note(requested: u32, send: u32, receive: u32) -> Option<String> {
+    // Linux reports twice the usable size to account for its bookkeeping.
+    let usable = |size: u32| {
+        if cfg!(target_os = "linux") {
+            size / 2
+        } else {
+            size
+        }
+    };
+    let (send, receive) = (usable(send), usable(receive));
+    (send.min(receive) < requested).then(|| {
+        format!(
+            "TCP window limited by the system: requested {requested} bytes, granted {send} bytes to send and {receive} bytes to receive"
+        )
+    })
 }
 
 async fn drain_tcp_receivers(streams: Vec<DataStream>, stop: CancellationToken) -> Vec<DataStream> {
@@ -1209,6 +1296,99 @@ mod tests {
             task.await.unwrap();
         }
     }
+    #[test]
+    fn window_note_appears_only_when_the_system_grants_less() {
+        let scale = if cfg!(target_os = "linux") { 2 } else { 1 };
+        assert_eq!(window_note(1000, 1000 * scale, 2000 * scale), None);
+        let note = window_note(1000, 1000 * scale, 600 * scale).unwrap();
+        assert!(note.contains("600"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_is_still_restarting_is_retried() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // The first connection meets a server that is closing its listener.
+            drop(listener.accept().await.unwrap());
+            let (mut control, _) = listener.accept().await.unwrap();
+            let mut cookie = [0_u8; COOKIE_SIZE];
+            control.read_exact(&mut cookie).await.unwrap();
+            control.write_all(&[ACCESS_DENIED as u8]).await.unwrap();
+            let (mut control, _) = listener.accept().await.unwrap();
+            control.read_exact(&mut cookie).await.unwrap();
+            control.write_all(&[SERVER_TERMINATE as u8]).await.unwrap();
+            control
+        });
+        let mut spec = loopback_spec();
+        spec.port = address.port();
+        let error = Iperf3Client::new()
+            .run_test(&spec, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ThroughputError::ServerTerminated),
+            "{error}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_server_that_stops_ends_the_test_early() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut control, _) = listener.accept().await.unwrap();
+            let mut cookie = [0_u8; COOKIE_SIZE];
+            control.read_exact(&mut cookie).await.unwrap();
+            control.write_all(&[PARAM_EXCHANGE as u8]).await.unwrap();
+            let length = control.read_u32().await.unwrap() as usize;
+            let mut parameters = vec![0_u8; length];
+            control.read_exact(&mut parameters).await.unwrap();
+            control.write_all(&[CREATE_STREAMS as u8]).await.unwrap();
+            let (mut data, _) = listener.accept().await.unwrap();
+            data.read_exact(&mut cookie).await.unwrap();
+            control
+                .write_all(&[TEST_START as u8, TEST_RUNNING as u8])
+                .await
+                .unwrap();
+            let mut buffer = vec![0_u8; TCP_BLOCK_SIZE];
+            data.read_exact(&mut buffer).await.unwrap();
+            control.write_all(&[SERVER_TERMINATE as u8]).await.unwrap();
+            (control, data)
+        });
+        let mut spec = loopback_spec();
+        spec.port = address.port();
+        spec.duration_secs = 30;
+        let started = Instant::now();
+        let error = Iperf3Client::new()
+            .run_test(&spec, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ThroughputError::ServerTerminated),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        server.await.unwrap();
+    }
+
+    fn loopback_spec() -> TestSpec {
+        crate::plan(
+            &crate::SuiteConfig {
+                target: "127.0.0.1".into(),
+                protocol: Protocol::Tcp,
+                single_test: true,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap()
+        .tests()
+        .next()
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn stalled_control_is_timed_out_and_cancellable() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

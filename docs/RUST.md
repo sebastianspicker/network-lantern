@@ -28,8 +28,17 @@ When launched from a legacy checkout, the CLI and desktop load `config/hosts.con
 from the working directory before applying named profiles and explicit settings;
 `NETWORK_LANTERN_HOSTS_FILE` names another file (a missing file is an error).
 Text after ` #` is a comment. The resolved host layer is snapshotted for the
-reviewed run, so later file changes do not change its targets. A missing or empty
-file keeps the built-in fallback hosts, and the plan says so in its warnings.
+reviewed run, so later file changes do not change its targets. An IP version for
+which neither the file nor the command lists hosts uses the built-in public hosts,
+and the plan says so in its warnings. The desktop form always sends the hosts typed into it, so there the file
+never decides the targets.
+
+`--target` names the throughput server or the path host. The `triage` and `baseline`
+workflows use it for throughput only; `workflow path` probes it. A host name is
+probed over IPv4 unless the same settings select `protocols` or trace `types`, and
+an address must match them. Path
+and tuning commands refuse measurement flags they do not use; settings from files only
+cause a warning.
 
 ## Native socket access
 
@@ -52,12 +61,13 @@ unprivileged ICMP:
   command works unprivileged wherever `doctor` reports ICMP access.
 
 If `doctor` reports no ICMP access, run the measurement with `sudo`, register the
-helper, or (Linux) allow unprivileged ICMP. Under `sudo`, output and profile
-paths must be absolute, and the run directory is then owned by root, so inspect it
-with `sudo` too:
+helper (only possible in a signed app bundle), or (Linux) allow unprivileged ICMP.
+Under `sudo`, output and profile paths must be absolute. The output folder then
+belongs to root, so inspect it with `sudo` too, and do not share it with runs
+without `sudo`, which could no longer write to it:
 
 ```sh
-sudo ./target/release/network-lantern path basic --target <authorized-host> --out "$PWD/logs"
+sudo ./target/release/network-lantern path basic --target <authorized-host> --out "$PWD/logs-sudo"
 ```
 
 A preview performs no DNS lookup, connection, helper authorization, or result
@@ -70,7 +80,12 @@ matrix plans 1,145 measurements with bidirectional TCP and 1,100 without, and
 `--single-test` selects one transmit measurement. `--max-total-tests 0` is
 unlimited, and retries do not consume the planned budget. A budget violation is
 rejected before networking or output creation, and nominal duration is the planned
-count multiplied by duration plus omission.
+count multiplied by duration plus omission. The UDP ramp of a DSCP class and
+direction ends once loss exceeds the threshold or a test fails; a ramp of more than
+1,000 steps is cut there, with a warning.
+
+Use iperf3 3.7 or newer on the server. Results without start and end times, as old
+servers send them, fail only after the full test.
 
 Configuration precedence is defaults, named profile, JSON configuration, then
 explicit settings and CLI flags. `--settings` accepts a JSON object; unknown keys
@@ -85,9 +100,10 @@ targets and measurement count. Empty legacy `HostsIPv4`/`HostsIPv6` aliases reta
 their fallback behavior; use the native keys when explicitly excluding a family.
 
 ```sh
+./target/release/network-lantern profiles save office --parameters '{"target":"fixture.invalid"}'
 ./target/release/network-lantern profiles list
 ./target/release/network-lantern profiles show office
-./target/release/network-lantern throughput --profile office --config config.json --dry-run
+./target/release/network-lantern throughput --profile office --dry-run
 ./target/release/network-lantern path basic --target fixture.invalid --settings '{"rounds":["Standard"],"skip_pathping":true}' --dry-run
 ./target/release/network-lantern path trace --target fixture.invalid --settings '{"rounds":["Standard"],"types":["ICMP4"],"cycles":3}' --dry-run
 ```
@@ -95,7 +111,8 @@ their fallback behavior; use the native keys when explicitly excluding a family.
 Path engines keep separate round and result semantics (see
 [Native socket access](#native-socket-access)). Every trace type looks up hop
 names (PTR) through the system resolvers, trying each `nameserver` in turn; only
-AS4/AS6 additionally send hop addresses to Team Cymru DNS for ASN data. A PTR
+AS4/AS6 additionally send public hop addresses to Team Cymru DNS for ASN data;
+private ones are not looked up. A PTR
 failure leaves `enrichment_complete` false but does not mark a non-AS trace as
 failed. MPLS4/MPLS6 and AS4/AS6 probe with ICMP, like ICMP4/ICMP6; they differ in
 the MPLS label stacks and ASN data they report. The MTU1400 round is skipped for
@@ -106,15 +123,18 @@ byte-identical MTR copy.
 
 Sampling cadence works like this:
 
-- Basic echo samples keep a one-second cadence.
+- Basic echo samples are one second apart, or up to the probe timeout after a lost
+  reply. A silent host therefore takes five seconds per sample by default.
 - Repeated hop sampling rotates through hops every 250 ms.
 - MTR-style traces pace individual TTL probes by dividing the cycle interval by
   the discovered hop count, starting from an estimate of ten hops.
 - The pinned MTR 0.96 reference uses a ten-second probe timeout and ends a sweep
-  after at most 12 unknown prior hops.
+  once more than 12 prior hops are unknown.
 
-Packet sizes include IP and transport headers; the MTU1400 trace round does not
-force IPv4 DF.
+Packet sizes include IP and transport headers. The MTU1400 trace round does not
+forbid fragmentation. The basic MTU1400_DF round does, for both IP versions; where
+a socket cannot, such as IPv6 without root on macOS, it reports the round as
+unsupported.
 
 Trace statistics accumulate incrementally. Each hop retains at most 64 distinct
 responders and MPLS stacks, and warns explicitly on a partial result if that limit
@@ -129,10 +149,12 @@ Work cancelled before a packet is sent does not increase sent counts.
 
 ## Saved data
 
-Each Rust execution writes a UUID-named directory under `logs` by default.
-`runs list` shows the newest run first, ordered by each run's start timestamp, and
+Each Rust execution writes a UUID-named directory under `logs` by default and
+prints its path to stderr. `runs list` shows the newest run first: native runs by
+the modification time of `summary.json`, legacy reports by their timestamp. It
 lists interrupted runs that have measurement records but no summary as
-`Incomplete`. Measurements are atomically published separately, and the summary records planned,
+`Incomplete`; `runs show` and `runs export` accept such a run's directory.
+Measurements are atomically published separately, and the summary records planned,
 executed, failed, succeeded, and skipped counts. Records carry a schema version
 and engine provenance. Cancellation preserves completed measurements and a partial
 summary when the filesystem remains writable.
@@ -152,8 +174,8 @@ limit is 16 MiB; keep the complete run directory for larger runs.
 
 CSV pages scan records without retaining the complete row set. Each page holds at
 most 100 rows and 1 MiB of serialized data; a row is limited to 256 KiB, and
-headers to 256 unique columns. Full CSV reads reject files over any of these
-limits and point the operator to pagination:
+headers to 256 unique columns. Every CSV file is limited to 16 MiB. Full CSV reads
+also reject files over any of these limits and point the operator to pagination:
 
 - more than 100,000 rows,
 - more than one million cells,
@@ -183,7 +205,11 @@ reason, capped at 20 entries plus a count of the rest.
 Throughput uses `0` for success, `11` for invalid input, `12` for missing
 prerequisites, `13` for connectivity, `14` for partial failure or threshold
 breach, `15` for total failure, and `16` for internal failure. Other CLI commands
-return `1` on failure, and SIGINT and SIGTERM map to `130` and `143` on Unix.
+return `1` on failure, as does any command whose output could not be written
+completely. SIGINT, SIGTERM and SIGHUP map to `130`, `143` and `129`
+on Unix. The first signal ends the run and saves what there is; a second SIGINT or
+SIGTERM stops the process at once. A run started with `nohup` ignores SIGHUP. A
+measurement that was cut short counts as skipped.
 Machine-readable errors contain a category and a bounded message. Measurements run
 sequentially, and a second run is rejected while the shared runtime is active.
 
@@ -191,10 +217,10 @@ sequentially, and a second run is rejected while the shared runtime is active.
 
 Pass `-v`/`--verbose`, or set `NETWORK_LANTERN_LOG` to `error`, `warn` (the
 default), `info`, `debug` or `trace`, to log to stderr. During an execution the
-same lines are also written to `run.log` in the run directory (owner-only). The
-log records the accepted request, the plan size, whether the helper or in-process
-sockets are used, any socket fallback, each measurement's start and outcome, and
-every warning. Attach `run.log`, `summary.json` and the `doctor --json` output to
+same lines are also written to `run.log` in the run directory (owner-only). By
+default that is only warnings and errors. With `-v` or `info` the log also records
+the accepted request, the plan size, whether the helper or in-process sockets are
+used, any socket fallback, and each measurement's start and outcome. Attach `run.log`, `summary.json` and the `doctor --json` output to
 bug reports.
 
 ## Verification
@@ -222,7 +248,8 @@ measurements. A reviewed tuning plan carries a `reviewed_operation_hash`; the de
 pins it, and execution refuses a plan that changed since review. On Windows the CLI
 requires it for tuning execution: copy it from `tuning --dry-run --json` and pass
 `--expect-hash <HASH>`. `workflow windows-tuning` also requires `--expect-hash <HASH>`
-from its `--dry-run`.
+from its `--dry-run`. Once a tuning change has begun, cancelling does not cut it
+short: it completes or rolls back, and the result says which.
 
 Profiles and Reports keep asynchronous results attached to the selection that
 requested them. Selecting another profile or report prevents an older response

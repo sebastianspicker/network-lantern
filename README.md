@@ -78,8 +78,9 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory site
 
 Then open <http://127.0.0.1:8000/>. The planner is a convenience layer, not an
 authority. It emits `network-lantern workflow ... --dry-run` commands for the
-Rust CLI, and that CLI's preview remains the source of truth for test counts,
-duration estimates, budget checks, and backup validation.
+Rust CLI; after a source build, write `./target/release/network-lantern` instead.
+That CLI's preview remains the source of truth for test counts, duration
+estimates, and budget checks. It does not read a tuning backup.
 
 ## Requirements
 
@@ -196,6 +197,8 @@ Default output and mutable-state locations:
 
 | Operation | Default location |
 | --- | --- |
+| Rust CLI run | `./logs/<run-id>/`, or the same folder under `--out` |
+| Rust CLI profile store | `.iperf3/profiles.json` |
 | Direct PowerShell or Bash path run | `~/logs` |
 | Direct throughput run | `./logs` |
 | Root workflow path and throughput artifacts | `artifacts/path` and `artifacts/throughput`, or the same children under `-OutRoot` |

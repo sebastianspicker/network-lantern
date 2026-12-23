@@ -6,20 +6,26 @@ file `/usr/libexec/network-lantern-helper`. Install the template unit in
 `/usr/share/polkit-1/rules.d/`, then run `systemctl daemon-reload`.
 
 The desktop and CLI request `network-lantern-helper@<uid>.service` through the
-systemd D-Bus API with interactive polkit authorization. The rule permits only an
-active local administrator to start or stop a numerically scoped Network Lantern
-unit. It grants no general service-management permission.
+systemd D-Bus API with interactive polkit authorization. For an active local
+session, the rule asks for an administrator password each time a numerically scoped
+Network Lantern unit is started or stopped. Other sessions, and all other units,
+keep systemd's own rules. JavaScript rules need polkit 0.106 or newer; Ubuntu 22.04
+has 0.105 and ignores the file.
 
-The root service creates one mode-0600 Unix socket for the requested UID under
-`/run/network-lantern`, plus a mode-0600, caller-owned 32-byte credential under
-`/var/lib/network-lantern/clients`. Each actual service start holds its per-UID
+Registration starts the unit but does not enable it, so after a restart register
+again, or run `systemctl enable network-lantern-helper@<uid>` once.
+
+The root service creates one mode-0600 Unix socket for the requested UID in
+`/run/network-lantern/<uid>`, plus a mode-0600, caller-owned 32-byte credential under
+`/var/lib/network-lantern/clients`. That directory is open to all users on purpose
+(mode 0755), so that each can reach their own key. Each actual service start holds its per-UID
 instance lock before atomically replacing any credential from an older
 incarnation.
 
 Normal and failed shutdowns revoke the credential. As a process-failure fallback,
 the unit's `ExecStopPost` invokes the helper's fixed cleanup mode. Cleanup takes
-no path or UID argument; it validates the canonical service UID environment and
-protected parent directories, and acquires the per-UID instance lock before
+no path or UID argument; it reads the UID from the service environment, validates
+the protected parent directories, and acquires the per-UID instance lock before
 removing the exact credential. A denied stop or a failed duplicate start
 therefore leaves the running service and its credential intact.
 

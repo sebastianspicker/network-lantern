@@ -198,7 +198,7 @@ execute_single_run() {
 
   set_round_extra_args "$round"
   # shellcheck disable=SC2154
-  local_extra_args=("${extra_args[@]}")
+  local_extra_args=(${extra_args[@]+"${extra_args[@]}"})
 
   set_mtr_args_for_type "$type"
   # shellcheck disable=SC2154
@@ -207,14 +207,14 @@ execute_single_run() {
   log_line INFO "RUN [$run_index/$TOTAL_RUNS] round=$round type=$type host=$host"
 
   if ((DRY_RUN)); then
-    log_line PLAN "mtr ${local_mtr_args[*]} ${local_extra_args[*]} $host"
+    log_line PLAN "mtr ${local_mtr_args[*]} ${local_extra_args[*]-} $host"
     return 0
   fi
 
   CURRENT_TMP=$(mktemp "${TMPDIR:-/tmp}/mtr-suite.XXXXXXXX")
   CURRENT_ERR=$(mktemp "${TMPDIR:-/tmp}/mtr-suite-err.XXXXXXXX")
   local mtr_status=0
-  if _capture_mtr_with_deadline "$host" "${local_mtr_args[@]}" "${local_extra_args[@]}"; then
+  if _capture_mtr_with_deadline "$host" "${local_mtr_args[@]}" ${local_extra_args[@]+"${local_extra_args[@]}"}; then
     :
   else
     mtr_status=$?

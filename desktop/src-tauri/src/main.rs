@@ -3,7 +3,7 @@ use lantern_contracts::Result;
 use lantern_runtime::{self as runtime, manager::RunManager, profiles::ProfileStore, reports};
 use serde_json::{Value, json};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 use tauri::{Manager, State};
@@ -112,8 +112,22 @@ async fn report_compare(baseline: String, current: String) -> Result<Value> {
     .await
 }
 #[tauri::command]
-async fn report_export(path: String, destination: String) -> Result<()> {
-    blocking(move || reports::export_file(&PathBuf::from(path), &PathBuf::from(destination))).await
+async fn report_export(path: String, destination: String) -> Result<PathBuf> {
+    blocking(move || {
+        let destination = PathBuf::from(destination);
+        reject_home_shorthand(&destination)?;
+        reports::export_file(&PathBuf::from(path), &destination)
+    })
+    .await
+}
+/// Only a shell expands `~`; here it would become a folder of that name.
+fn reject_home_shorthand(path: &Path) -> Result<()> {
+    if path.starts_with("~") {
+        return Err(lantern_contracts::Error::validation(
+            "'~' is not expanded here; enter the full path",
+        ));
+    }
+    Ok(())
 }
 #[tauri::command]
 async fn helper_register(state: State<'_, AppState>) -> Result<Value> {
@@ -148,7 +162,8 @@ fn main() {
         .manage(AppState::default())
         .setup(|app| {
             // A released app starts in "/" (Finder) or its install folder (Explorer); keep the
-            // relative defaults (results, .iperf3/profiles.json, config/hosts.conf) per user.
+            // relative defaults (results, .iperf3/profiles.json) per user. A config/hosts.conf
+            // there never decides the targets: the form always sends its own.
             #[cfg(not(debug_assertions))]
             {
                 let data = app.path().app_data_dir()?;
@@ -201,6 +216,15 @@ fn main() {
                 api.prevent_exit();
                 begin_shutdown(app, &state);
             }
+            // Quit in the macOS app menu or Dock ends the process without asking first, so
+            // this is the last chance to save the run.
+            tauri::RunEvent::Exit => {
+                tauri::async_runtime::block_on(drain(
+                    &state.runs,
+                    &state.helper_changing,
+                    SHUTDOWN_LIMIT,
+                ));
+            }
             _ => {}
         }
     });
@@ -236,27 +260,30 @@ async fn await_flag_clear(flag: &AtomicBool, deadline: std::time::Duration) -> b
     .await
     .is_ok()
 }
+const SHUTDOWN_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Cancels the active run and waits for it and for a helper change, which is never cut
+/// short; false when the shared limit passes first.
+async fn drain(
+    manager: &RunManager,
+    helper_changing: &AtomicBool,
+    limit: std::time::Duration,
+) -> bool {
+    manager.cancel_active();
+    let deadline = tokio::time::Instant::now() + limit;
+    let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
+    let measurement_done = await_measurement_cleanup(manager, remaining()).await;
+    let helper_done = await_flag_clear(helper_changing, remaining()).await;
+    measurement_done && helper_done
+}
 fn begin_shutdown(app: &tauri::AppHandle, state: &AppState) {
     if state.shutting_down.swap(true, Ordering::SeqCst) {
         return;
     }
-    state.runs.cancel_active();
     let handle = app.clone();
     let manager = state.runs.clone();
     tauri::async_runtime::spawn(async move {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        let measurement_done = await_measurement_cleanup(
-            &manager,
-            deadline.saturating_duration_since(tokio::time::Instant::now()),
-        )
-        .await;
-        // A helper change is never cancelled mid-way; it is waited for under the same deadline.
-        let helper_done = await_flag_clear(
-            &handle.state::<AppState>().helper_changing,
-            deadline.saturating_duration_since(tokio::time::Instant::now()),
-        )
-        .await;
-        if measurement_done && helper_done {
+        let helper_changing = &handle.state::<AppState>().helper_changing;
+        if drain(&manager, helper_changing, SHUTDOWN_LIMIT).await {
             handle.exit(0);
         } else {
             // Keep the window and cancellation state visible while cleanup continues.
@@ -281,6 +308,25 @@ mod tests {
         run.finish(lantern_contracts::exit::CANCELLED, None);
         assert!(await_measurement_cleanup(&manager, std::time::Duration::from_millis(5)).await);
         assert!(!measurement_active(&manager));
+    }
+    #[tokio::test]
+    async fn exit_cancels_the_run_and_waits_until_it_is_saved() {
+        let manager = RunManager::default();
+        let run = manager.begin(1).unwrap();
+        let idle = AtomicBool::new(false);
+        let limit = std::time::Duration::from_secs(5);
+        let finish = async {
+            run.cancel.cancelled().await;
+            run.finish(lantern_contracts::exit::CANCELLED, None);
+        };
+        let (drained, ()) = tokio::join!(drain(&manager, &idle, limit), finish);
+        assert!(drained);
+        assert!(!measurement_active(&manager));
+    }
+    #[test]
+    fn export_paths_with_a_home_shorthand_are_refused() {
+        assert!(reject_home_shorthand(Path::new("~/Desktop/report.json")).is_err());
+        assert!(reject_home_shorthand(Path::new("exports/~report.json")).is_ok());
     }
     #[tokio::test]
     async fn shutdown_waits_for_a_helper_change_and_its_guard_clears_the_flag() {

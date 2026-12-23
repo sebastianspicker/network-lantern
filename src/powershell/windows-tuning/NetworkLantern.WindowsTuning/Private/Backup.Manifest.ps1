@@ -419,7 +419,7 @@ function Test-NetworkTuningBackupPathTrust {
         }
 
         if ($identitySid -notin $trustedOwnerSids -and (($rule.FileSystemRights -band $writeRights) -ne 0)) {
-          return [pscustomobject]@{ IsTrusted = $false; Message = "Backup path is writable by an untrusted identity: $path" }
+          return [pscustomobject]@{ IsTrusted = $false; Message = "Backup path is accessible to an untrusted identity: $path" }
         }
       }
     } catch {
@@ -430,6 +430,22 @@ function Test-NetworkTuningBackupPathTrust {
   return [pscustomobject]@{ IsTrusted = $true; Message = '' }
 }
 
+function Test-NetworkTuningBackupFolderUnreadable {
+  [CmdletBinding()]
+  [OutputType([bool])]
+  param([Parameter(Mandatory)][string]$Path)
+
+  try {
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return $false }
+    $null = [System.IO.Directory]::GetFileSystemEntries($Path)
+  } catch [System.UnauthorizedAccessException] {
+    return $true
+  } catch {
+    return $false
+  }
+  return $false
+}
+
 function Read-NetworkTuningBackupManifest {
   [CmdletBinding()]
   [OutputType([pscustomobject])]
@@ -437,6 +453,9 @@ function Read-NetworkTuningBackupManifest {
     [Parameter(Mandatory)][string]$BackupFolder
   )
 
+  if (Test-NetworkTuningBackupFolderUnreadable -Path $BackupFolder) {
+    return [pscustomobject]@{ Status = 'Invalid'; Message = "Backup folder is not readable; run elevated: $BackupFolder"; Manifest = $null }
+  }
   $manifestPath = Join-Path -Path $BackupFolder -ChildPath $script:NetworkTuningBackupFileManifest
   if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
     return [pscustomobject]@{ Status = 'Missing'; Message = 'No backup summary file found.'; Manifest = $null }

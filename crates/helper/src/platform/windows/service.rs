@@ -1,6 +1,6 @@
 //! Native Windows Service Control Manager and UAC lifecycle.
 
-use super::{serve, validate_regular_directory, validate_regular_file};
+use super::{super::strip_verbatim, serve, validate_regular_directory, validate_regular_file};
 use crate::{HelperError, HelperServer, Result};
 use std::{
     ffi::{OsStr, OsString},
@@ -13,9 +13,10 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_INSUFFICIENT_BUFFER,
-        ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
-        ERROR_SERVICE_NOT_ACTIVE, GetLastError, INVALID_HANDLE_VALUE, MAX_PATH, WAIT_OBJECT_0,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED, ERROR_CANCELLED,
+        ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
+        ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE, GetLastError, INVALID_HANDLE_VALUE,
+        MAX_PATH, WAIT_OBJECT_0,
     },
     Security::WinTrust::{
         WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
@@ -186,7 +187,9 @@ fn elevate(action: ElevationAction<'_>) -> Result<()> {
     }
     if exit_code != 0 {
         return Err(HelperError::Unavailable(format!(
-            "Elevated Windows helper exited with code {exit_code}"
+            "Elevated Windows helper failed because {} (code {exit_code}); for details, run this in an administrator console: \"{}\" {parameters}",
+            HelperError::exit_reason(exit_code),
+            helper.display()
         )));
     }
     Ok(())
@@ -336,8 +339,9 @@ unsafe extern "system" fn control_handler(
                 stop.cancel();
             }
         }
-        SERVICE_CONTROL_INTERROGATE => report_status(SERVICE_RUNNING, 0, 0),
-        _ => {}
+        // The service manager already has the last reported state.
+        SERVICE_CONTROL_INTERROGATE => {}
+        _ => return ERROR_CALL_NOT_IMPLEMENTED,
     }
     0
 }
@@ -430,7 +434,8 @@ fn ensure_service_command(service: &ScHandle, expected: &str) -> Result<()> {
     if needed == 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
         return Err(last("size Windows helper service configuration"));
     }
-    let mut buffer = vec![0_u8; needed as usize];
+    // u64 elements keep the buffer aligned for the QUERY_SERVICE_CONFIGW cast.
+    let mut buffer = vec![0_u64; (needed as usize).div_ceil(8)];
     if unsafe { QueryServiceConfigW(service.0, buffer.as_mut_ptr().cast(), needed, &mut needed) }
         == 0
     {
@@ -463,7 +468,16 @@ fn installed_helper_path() -> Result<PathBuf> {
         .canonicalize()
         .map_err(|error| HelperError::transport("canonicalize helper executable", error))?;
     ensure_in_program_files(&current)?;
-    Ok(current)
+    Ok(plain_path(current))
+}
+
+/// The usual spelling of a canonicalized path; the service command and `ShellExecuteExW`
+/// take no `\\\\?\\` form.
+fn plain_path(path: PathBuf) -> PathBuf {
+    match path.to_str() {
+        Some(text) => PathBuf::from(strip_verbatim(text)),
+        None => path,
+    }
 }
 
 fn deployed_helper_for(app: &Path) -> Result<PathBuf> {
@@ -476,7 +490,7 @@ fn deployed_helper_for(app: &Path) -> Result<PathBuf> {
         HelperError::transport("canonicalize deployed helper executable", error)
     })?;
     ensure_in_program_files(&helper)?;
-    Ok(helper)
+    Ok(plain_path(helper))
 }
 
 fn validate_helper_path(path: &Path) -> Result<()> {
@@ -681,6 +695,12 @@ mod tests {
             ))
             .unwrap(),
             r#""C:\Program Files\Network Lantern\network-lantern-helper.exe" --service"#
+        );
+        let canonical = PathBuf::from(r"\\?\C:\Program Files\X\network-lantern-helper.exe");
+        assert!(service_command(&canonical).is_err());
+        assert_eq!(
+            service_command(&plain_path(canonical)).unwrap(),
+            r#""C:\Program Files\X\network-lantern-helper.exe" --service"#
         );
         assert!(service_command(Path::new(r"\\server\share\network-lantern-helper.exe")).is_err());
         assert!(service_command(Path::new("C:\\bad\"path\\network-lantern-helper.exe")).is_err());

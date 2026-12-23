@@ -8,6 +8,7 @@ license.workspace = true
 lantern-packet = { path = "../packet" }
 lantern-path-io = { path = "../path-io" }
 serde.workspace = true
+log.workspace = true
 rand.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

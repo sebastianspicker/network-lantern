@@ -195,7 +195,7 @@ param(
 
   [switch]$SkipReachabilityCheck,
 
-  [int[]]$MtuSizes,
+  [string[]]$MtuSizes,
 
   [int]$ConnectTimeoutMs,
 
@@ -207,7 +207,7 @@ param(
 
   [double]$UdpLossThreshold,
 
-  [int[]]$TcpStreams,
+  [string[]]$TcpStreams,
 
   [string[]]$TcpWindows,
 
@@ -301,6 +301,24 @@ $forwardParams = @{}
 # Validate directly supplied values with the module's own rules (the same ranges and sets as the
 # Measure-NetworkThroughput parameters). Failures exit 11 as documented.
 try {
+  # pwsh -File passes a comma list as one literal string, so the list parameters are bound as strings and split here.
+  foreach ($key in @('MtuSizes', 'TcpStreams', 'TcpWindows', 'DscpClasses')) {
+    if (-not $PSBoundParameters.ContainsKey($key) -or $null -eq $PSBoundParameters[$key]) { continue }
+    $items = @($PSBoundParameters[$key] | ForEach-Object { ([string]$_).Split(',') } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($key -in @('MtuSizes', 'TcpStreams')) {
+      $items = @(foreach ($item in $items) {
+          $number = 0
+          if (-not [int]::TryParse($item, [System.Globalization.NumberStyles]::Integer, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$number)) {
+            throw "$key value '$item' is not a whole number."
+          }
+          $number
+        })
+      $PSBoundParameters[$key] = [int[]]$items
+    }
+    else {
+      $PSBoundParameters[$key] = [string[]]$items
+    }
+  }
   $boundValues = @{}
   foreach ($key in $PSBoundParameters.Keys) {
     if ($defaultParams.ContainsKey($key)) {

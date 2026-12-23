@@ -17,7 +17,6 @@ param(
   [ValidateRange(1, 1000)][int]$PathpingProbes = 50,
   [ValidateRange(1, 60000)][int]$PathpingTimeoutMs = 3000,
   [ValidateRange(0, 86400)][int]$ToolTimeoutSec = 0,
-  [ValidateSet('IPv4', 'IPv6')]
   [string[]]$Protocols = @('IPv4', 'IPv6'),
   [string[]]$Rounds = @('Standard'),
   [switch]$SkipPathping,
@@ -33,6 +32,13 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $manifestPath = Join-Path $repoRoot 'src/powershell/path/NetworkLantern.Path/NetworkLantern.Path.psd1'
 Import-Module -Name $manifestPath -Force -ErrorAction Stop
+
+# Under pwsh -File a comma list arrives as one string: split it here.
+foreach ($name in @('HostsIPv4', 'HostsIPv6', 'Protocols', 'Rounds')) {
+  if ($PSBoundParameters.ContainsKey($name) -and $null -ne $PSBoundParameters[$name]) {
+    $PSBoundParameters[$name] = [string[]]@($PSBoundParameters[$name] | ForEach-Object { $_.Split(',') } | ForEach-Object { $_.Trim() })
+  }
+}
 
 $runResults = New-Object System.Collections.Generic.List[object]
 Invoke-NetworkPathDiagnostics @PSBoundParameters | ForEach-Object {

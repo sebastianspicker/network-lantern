@@ -10,9 +10,13 @@ does not mean the setting improves any particular workload.
 | UDP port DSCP policies | `Safe`, `Measured` | Creates one managed `NetQosPolicy` per requested UDP port |
 | Application DSCP policies | `Safe`, `Measured` | Creates managed policies only when `-IncludeAppPolicies` and `-AppPaths` are supplied |
 | Energy Efficient Ethernet | `Measured` | Attempts to disable standardized NIC keyword `*EEE` |
-| Green Ethernet | `Measured` | Attempts to disable standardized NIC keyword `*GreenEthernet` |
-| Power Saving Mode | `Measured` | Attempts to disable standardized NIC keyword `*PowerSavingMode` |
+| Green Ethernet | `Measured` | Attempts to disable driver-specific NIC keyword `*GreenEthernet` |
+| Power Saving Mode | `Measured` | Attempts to disable driver-specific NIC keyword `*PowerSavingMode` |
 | High Performance power plan | `Measured` | Selected by default for the profile |
+
+Many adapters do not offer the two driver-specific keywords. Changes take effect
+only after the adapter restarts, and `NicPowerSaving` is reported as `Skipped` when
+nothing could be applied.
 
 The public Apply path does not change these settings:
 

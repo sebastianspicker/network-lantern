@@ -15,7 +15,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $patterns = @(
-  '-----BEGIN (RSA|DSA|EC|OPENSSH|PGP|ENCRYPTED) PRIVATE KEY-----',
+  '-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----',
   'AKIA[0-9A-Z]{16}',
   'ASIA[0-9A-Z]{16}',
   'ghp_[A-Za-z0-9]{36}',
@@ -26,6 +26,7 @@ $patterns = @(
   'github_pat_[A-Za-z0-9_]{22,}',
   'xox[baprs]-[A-Za-z0-9-]{10,48}',
   'sk-[A-Za-z0-9]{20,}',
+  'sk-(ant|proj)-[A-Za-z0-9_-]{20,}',
   'AIza[A-Za-z0-9_\\-]{35}',
   'eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}',
   'npm_[A-Za-z0-9]{36}',
@@ -42,15 +43,29 @@ $root = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).Path
 $git = Get-Command -Name git -ErrorAction SilentlyContinue
 
 if ((Test-Path -LiteralPath (Join-Path $root '.git')) -and $git) {
-  $relativeFiles = @(& $git.Source -C $root ls-files --cached --others --exclude-standard)
-  if ($LASTEXITCODE -ne 0) {
+  # Git quotes names with non-ASCII characters by default and always writes UTF-8.
+  $gitArguments = @('-C', $root, '-c', 'core.quotepath=off', 'ls-files')
+  $consoleEncoding = [Console]::OutputEncoding
+  try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $relativeFiles = @(& $git.Source @gitArguments --cached --others --exclude-standard)
+    $listed = $LASTEXITCODE -eq 0
+    $deletedFiles = @(& $git.Source @gitArguments --deleted)
+    $listed = $listed -and $LASTEXITCODE -eq 0
+  } finally {
+    [Console]::OutputEncoding = $consoleEncoding
+  }
+  if (-not $listed) {
     throw 'Could not enumerate Git publication candidates for secret scanning.'
   }
   $files = @(
     foreach ($relativeFile in $relativeFiles) {
       $fullPath = Join-Path -Path $root -ChildPath $relativeFile
-      if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) { continue }
-      Get-Item -LiteralPath $fullPath -Force -ErrorAction Stop
+      if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
+        Get-Item -LiteralPath $fullPath -Force -ErrorAction Stop
+      } elseif ($deletedFiles -cnotcontains $relativeFile -and -not (Test-Path -LiteralPath $fullPath)) {
+        throw "The secret scan could not find a file that Git lists: $relativeFile"
+      }
     }
   )
 } else {

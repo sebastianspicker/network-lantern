@@ -76,7 +76,44 @@ pub(crate) fn directory_identity(path: &Path) -> Result<FileIdentity> {
     Ok(TrustedDirectory::open(path, "identify directory")?.identity())
 }
 
+/// Name prefixes of the folders this tool creates and may delete again, each followed
+/// by 32 hex digits. A set-aside backup also carries the name of the folder it was.
+const DISPOSABLE_PREFIXES: [&str; 4] = [
+    "NetworkLantern-Restore-",
+    "NetworkLantern-quarantine-",
+    "NetworkLantern-apply-rollback-",
+    ".network-lantern-backup-",
+];
+pub(crate) const PREVIOUS_PREFIX: &str = ".network-lantern-previous-";
+
+/// The rest of a name after `prefix` and 32 hex digits.
+pub(crate) fn after_unique_prefix<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = name.strip_prefix(prefix)?;
+    let unique = rest.get(..32)?;
+    unique
+        .bytes()
+        .all(|byte| byte.is_ascii_hexdigit())
+        .then(|| &rest[32..])
+}
+
+fn is_disposable(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    DISPOSABLE_PREFIXES
+        .iter()
+        .any(|prefix| after_unique_prefix(name, prefix) == Some(""))
+        || after_unique_prefix(name, PREVIOUS_PREFIX).is_some_and(|rest| rest.starts_with('-'))
+}
+
+/// Deletes a folder this tool created, recognised by its name and its identity.
 pub(crate) fn remove_owned_directory(path: &Path, expected: FileIdentity) -> Result<()> {
+    if !is_disposable(path) {
+        return Err(TuningError::BackupInvalid(format!(
+            "refused to remove a folder this tool did not create: {}",
+            path.display()
+        )));
+    }
     if directory_identity(path)? != expected {
         return Err(TuningError::BackupInvalid(format!(
             "refused to remove replaced directory: {}",
@@ -102,8 +139,12 @@ pub(crate) fn remove_owned_directory(path: &Path, expected: FileIdentity) -> Res
             "owned directory identity changed during cleanup".into(),
         ));
     }
-    std::fs::remove_dir_all(&disposal)
-        .map_err(|source| TuningError::io("remove owned directory", source))?;
+    std::fs::remove_dir_all(&disposal).map_err(|source| {
+        TuningError::BackupInvalid(format!(
+            "it is now at {} and could not be deleted: {source}",
+            disposal.display()
+        ))
+    })?;
     TrustedDirectory::open(parent, "open cleanup parent")?.sync()
 }
 
@@ -382,6 +423,29 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_deleted_is_named_where_it_is_now() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let owned = root.join(format!("NetworkLantern-quarantine-{}", "0".repeat(32)));
+        let locked = owned.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("file"), b"").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let error = remove_owned_directory(&owned, directory_identity(&owned).unwrap());
+        let moved = std::fs::read_dir(&root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::set_permissions(moved.join("locked"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains(moved.to_str().unwrap()), "{error}");
+    }
     #[test]
     fn bounded_read_rejects_growth_without_unbounded_allocation() {
         let temp = tempfile::tempdir().unwrap();
@@ -438,9 +502,45 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_refuses_a_folder_this_tool_did_not_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("NetworkLantern");
+        std::fs::create_dir(&path).unwrap();
+        let identity = directory_identity(&path).unwrap();
+        assert!(remove_owned_directory(&path, identity).is_err());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn only_names_this_tool_creates_are_disposable() {
+        let id = "0123456789abcdef0123456789abcdef";
+        for name in [
+            format!("NetworkLantern-Restore-{id}"),
+            format!(".network-lantern-backup-{id}"),
+            format!(".network-lantern-previous-{id}-NetworkLantern"),
+        ] {
+            assert!(is_disposable(&Path::new("/data").join(name)));
+        }
+        for path in [
+            "/".to_owned(),
+            r"C:\Users".into(),
+            "/data/NetworkLantern".into(),
+            "/data/NetworkLantern-Restore-".into(),
+            format!("/data/NetworkLantern-Restore-{}", &id[1..]),
+            format!("/data/NetworkLantern-Restore-{id}/child"),
+            format!("/data/NetworkLantern-Restore-{id}-x"),
+            format!("/data/.network-lantern-previous-{id}"),
+        ] {
+            assert!(!is_disposable(Path::new(&path)), "{path}");
+        }
+    }
+
+    #[test]
     fn owned_directory_cleanup_refuses_a_replacement_tree() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("owned");
+        let path = temp
+            .path()
+            .join(format!("NetworkLantern-Restore-{}", "0".repeat(32)));
         let moved = temp.path().join("moved");
         std::fs::create_dir(&path).unwrap();
         let expected = directory_identity(&path).unwrap();

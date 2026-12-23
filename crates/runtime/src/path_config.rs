@@ -90,6 +90,51 @@ impl PathConfig {
         }
         Ok(())
     }
+    /// Notes on changed settings that the selected engine does not read. They are
+    /// not rejected, because saved requests carry the settings of both engines.
+    pub fn unused_settings(&self, trace: bool) -> Vec<String> {
+        let defaults = Self::default();
+        let (engine, settings) = if trace {
+            let settings = [
+                ("ping_count", self.ping_count != defaults.ping_count),
+                (
+                    "pathping_probes",
+                    self.pathping_probes != defaults.pathping_probes,
+                ),
+                (
+                    "pathping_timeout_ms",
+                    self.pathping_timeout_ms != defaults.pathping_timeout_ms,
+                ),
+                (
+                    "skip_pathping",
+                    self.skip_pathping != defaults.skip_pathping,
+                ),
+            ];
+            ("trace", settings)
+        } else {
+            let settings = [
+                ("cycles", self.cycles != defaults.cycles),
+                ("interval_ms", self.interval_ms != defaults.interval_ms),
+                (
+                    "run_timeout_ms",
+                    self.run_timeout_ms != defaults.run_timeout_ms,
+                ),
+                ("types", self.types != defaults.types),
+            ];
+            ("basic", settings)
+        };
+        settings
+            .into_iter()
+            .filter(|(_, changed)| *changed)
+            .map(|(name, _)| format!("'{name}' has no effect on path {engine}"))
+            .collect()
+    }
+    fn families(&self) -> Result<Vec<AddressFamily>> {
+        self.protocols
+            .iter()
+            .map(|protocol| family(protocol))
+            .collect()
+    }
     pub fn basic(&self) -> Result<(BasicPlan, BasicSettings)> {
         self.validate()?;
         let rounds = if self.rounds.is_empty() {
@@ -106,15 +151,7 @@ impl PathConfig {
                 })
                 .collect::<Result<_>>()?
         };
-        let families = self
-            .protocols
-            .iter()
-            .map(|p| match p.to_ascii_lowercase().as_str() {
-                "ipv4" => Ok(AddressFamily::Ipv4),
-                "ipv6" => Ok(AddressFamily::Ipv6),
-                _ => Err(Error::validation("Unknown IP family")),
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let families = self.families()?;
         let plan =
             lantern_path_basic::build_plan(&rounds, &families, &self.hosts_ipv4, &self.hosts_ipv6)
                 .map_err(|e| Error::validation(e.to_string()))?;
@@ -159,7 +196,18 @@ impl PathConfig {
                     .ok_or_else(|| Error::validation(format!("Unknown trace type {s}")))
             })
             .collect::<Result<Vec<_>>>()?;
-        let plan =
+        let families = self.families()?;
+        let types = types
+            .into_iter()
+            .filter(|probe_type| families.contains(&probe_type.family()))
+            .collect::<Vec<_>>();
+        if types.is_empty() {
+            return Err(Error::validation(format!(
+                "No selected trace type uses the selected protocols ({})",
+                self.protocols.join(", ")
+            )));
+        }
+        let mut plan =
             lantern_path_trace::build_plan(&rounds, &types, &self.hosts_ipv4, &self.hosts_ipv6)
                 .map_err(|e| Error::validation(e.to_string()))?;
         let settings = TraceSettings {
@@ -171,6 +219,7 @@ impl PathConfig {
             tcp_port: self.tcp_port,
             ..TraceSettings::default()
         };
+        plan.warnings.extend(settings.run_timeout_warning());
         for round in rounds {
             for probe_type in &types {
                 round
@@ -182,7 +231,108 @@ impl PathConfig {
         Ok((plan, settings))
     }
 }
-pub fn translate(layer: &Value) -> Result<Value> {
+fn family(protocol: &str) -> Result<AddressFamily> {
+    match protocol.to_ascii_lowercase().as_str() {
+        "ipv4" => Ok(AddressFamily::Ipv4),
+        "ipv6" => Ok(AddressFamily::Ipv6),
+        _ => Err(Error::validation("Unknown IP family")),
+    }
+}
+/// The families a layer asks for by itself: its `protocols`, else, for a trace,
+/// those of its `types`.
+fn requested_families(
+    layer: &serde_json::Map<String, Value>,
+    trace: bool,
+) -> Result<Vec<AddressFamily>> {
+    let list = |wanted: &str| {
+        layer
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(wanted))
+            .and_then(|(_, value)| value.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    };
+    let protocols = list("protocols").map(family).collect::<Result<Vec<_>>>()?;
+    if !protocols.is_empty() || !trace {
+        return Ok(protocols);
+    }
+    Ok(type_families(list("types")))
+}
+fn type_families<'a>(types: impl Iterator<Item = &'a str>) -> Vec<AddressFamily> {
+    types
+        .filter_map(|name| {
+            TraceType::ALL
+                .iter()
+                .find(|probe_type| probe_type.name().eq_ignore_ascii_case(name))
+        })
+        .map(|probe_type| probe_type.family())
+        .collect()
+}
+/// The IP versions that a request probes on built-in hosts, because none of its
+/// layers lists hosts for them.
+pub fn families_on_built_in_hosts(layers: &[Value], trace: bool) -> Result<Vec<&'static str>> {
+    let (config, _) = resolve(layers, false, trace)?;
+    let mut probed = config.families()?;
+    if trace {
+        let types = type_families(config.types.iter().map(String::as_str));
+        probed.retain(|family| types.contains(family));
+    }
+    let layers = layers
+        .iter()
+        .map(|layer| translate(layer, trace))
+        .collect::<Result<Vec<_>>>()?;
+    Ok([
+        (AddressFamily::Ipv4, "hosts_ipv4", "IPv4"),
+        (AddressFamily::Ipv6, "hosts_ipv6", "IPv6"),
+    ]
+    .into_iter()
+    .filter(|(family, hosts, _)| {
+        probed.contains(family) && !layers.iter().any(|layer| layer.get(hosts).is_some())
+    })
+    .map(|(_, _, name)| name)
+    .collect())
+}
+/// Host lists for a single `target`. An address fixes its own family; a name is
+/// probed over the families the same layer asks for, or IPv4.
+fn target_layer(host: &str, requested: &[AddressFamily]) -> Result<[(&'static str, Value); 3]> {
+    let address = host.split('%').next().unwrap_or(host);
+    let literal = address.parse::<std::net::IpAddr>().ok().map(|address| {
+        if address.is_ipv6() {
+            AddressFamily::Ipv6
+        } else {
+            AddressFamily::Ipv4
+        }
+    });
+    let families = match literal {
+        Some(family) if !requested.is_empty() && !requested.contains(&family) => {
+            return Err(Error::validation(format!(
+                "target {host} does not match the selected protocols or trace types"
+            )));
+        }
+        Some(family) => vec![family],
+        None if requested.is_empty() => vec![AddressFamily::Ipv4],
+        None => requested.to_vec(),
+    };
+    let hosts = |family| {
+        if families.contains(&family) {
+            json!([host])
+        } else {
+            json!([])
+        }
+    };
+    let protocols = [(AddressFamily::Ipv4, "IPv4"), (AddressFamily::Ipv6, "IPv6")]
+        .into_iter()
+        .filter(|(family, _)| families.contains(family))
+        .map(|(_, name)| name)
+        .collect::<Vec<_>>();
+    Ok([
+        ("hosts_ipv4", hosts(AddressFamily::Ipv4)),
+        ("hosts_ipv6", hosts(AddressFamily::Ipv6)),
+        ("protocols", json!(protocols)),
+    ])
+}
+pub fn translate(layer: &Value, trace: bool) -> Result<Value> {
     let object = layer
         .as_object()
         .ok_or_else(|| Error::validation("Path settings must be an object"))?;
@@ -198,19 +348,9 @@ pub fn translate(layer: &Value) -> Result<Value> {
             let host = value
                 .as_str()
                 .ok_or_else(|| Error::validation("target must be a string"))?;
-            let ipv6 = host.parse::<std::net::Ipv6Addr>().is_ok();
-            output.insert(
-                "hosts_ipv4".into(),
-                if ipv6 { json!([]) } else { json!([host]) },
-            );
-            output.insert(
-                "hosts_ipv6".into(),
-                if ipv6 { json!([host]) } else { json!([]) },
-            );
-            output.insert(
-                "protocols".into(),
-                json!([if ipv6 { "IPv6" } else { "IPv4" }]),
-            );
+            for (name, value) in target_layer(host, &requested_families(object, trace)?)? {
+                output.insert(name.into(), value);
+            }
             continue;
         }
         // Legacy workflow aliases omit empty host selections to retain fallbacks.
@@ -227,7 +367,10 @@ pub fn translate(layer: &Value) -> Result<Value> {
     Ok(Value::Object(output))
 }
 pub fn resolve(layers: &[Value], strict: bool, trace: bool) -> Result<(PathConfig, Vec<String>)> {
-    let layers = layers.iter().map(translate).collect::<Result<Vec<_>>>()?;
+    let layers = layers
+        .iter()
+        .map(|layer| translate(layer, trace))
+        .collect::<Result<Vec<_>>>()?;
     let (value, warnings) = crate::config::merge_layers(
         serde_json::to_value(if trace {
             PathConfig {
@@ -248,6 +391,50 @@ pub fn resolve(layers: &[Value], strict: bool, trace: bool) -> Result<(PathConfi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_follows_the_families_the_request_asks_for() {
+        let resolved = |layer: Value| resolve(&[layer], true, true).unwrap().0;
+        let named = resolved(json!({"target":"h.invalid"}));
+        assert_eq!((named.hosts_ipv4.len(), named.hosts_ipv6.len()), (1, 0));
+        let ipv6 = resolved(json!({"target":"h.invalid","protocols":["IPv6"]}));
+        assert_eq!((ipv6.hosts_ipv4.len(), ipv6.hosts_ipv6.len()), (0, 1));
+        let types = resolved(json!({"target":"h.invalid","types":["ICMP4","ICMP6"]}));
+        assert_eq!((types.hosts_ipv4.len(), types.hosts_ipv6.len()), (1, 1));
+        assert_eq!(types.trace().unwrap().0.total_items, 2);
+        let zoned = resolved(json!({"target":"fe80::1%en0"}));
+        assert_eq!(zoned.hosts_ipv6, ["fe80::1%en0"]);
+        let mismatch = json!({"target":"192.0.2.1","protocols":["IPv6"]});
+        assert!(resolve(&[mismatch], true, true).is_err());
+        // Trace types say nothing about a basic run, which does not read them.
+        let basic = json!({"target":"h.invalid","types":["ICMP6"]});
+        let basic = resolve(&[basic], true, false).unwrap().0;
+        assert_eq!((basic.hosts_ipv4.len(), basic.hosts_ipv6.len()), (1, 0));
+    }
+
+    #[test]
+    fn trace_honours_protocols_and_reports_settings_without_effect() {
+        let layer = json!({"protocols":["IPv4"],"ping_count":3,"cycles":600});
+        let (config, _) = resolve(&[layer], true, true).unwrap();
+        let plan = config.trace().unwrap().0;
+        assert!(plan.types.iter().all(|t| t.family() == AddressFamily::Ipv4));
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        assert_eq!(
+            config.unused_settings(true),
+            ["'ping_count' has no effect on path trace"]
+        );
+        assert_eq!(
+            config.unused_settings(false),
+            ["'cycles' has no effect on path basic"]
+        );
+        let (config, _) = resolve(
+            &[json!({"protocols":["IPv4"],"types":["ICMP6"]})],
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(config.trace().is_err());
+    }
 
     #[test]
     fn native_empty_host_lists_override_defaults_and_earlier_layers() {

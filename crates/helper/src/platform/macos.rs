@@ -2,6 +2,7 @@
 mod credentials;
 mod ffi;
 mod identity;
+mod slots;
 mod transport;
 use super::{HelperStatus, RegistrationState};
 use crate::{
@@ -52,21 +53,24 @@ pub(super) async fn status() -> Result<HelperStatus> {
         SMAppServiceStatus::NotRegistered => RegistrationState::NotRegistered,
         _ => RegistrationState::Unavailable,
     };
-    let reachable = if registration == RegistrationState::Registered {
+    let reply = if registration == RegistrationState::Registered {
         transport::exchange(
             transport::Message::Status,
             &CancellationToken::new(),
             Duration::from_secs(2),
         )
         .await
-        .is_ok()
+        .ok()
     } else {
-        false
+        None
     };
-    let authorized = reachable && load_secret().is_ok();
+    let reachable = reply.is_some();
+    let quarantined = reply.is_some_and(|reply| reply["quarantined"] == true);
+    let authorized = reachable && !quarantined && load_secret().is_ok();
     Ok(HelperStatus{registration,service_reachable:reachable,authorized,detail:Some(match registration {
         RegistrationState::RequiresApproval=>"Approve Network Lantern in System Settings > General > Login Items, then register again to finish the authenticated setup",
         RegistrationState::Registered if !reachable=>"Registered service did not complete an authenticated XPC status request",
+        RegistrationState::Registered if quarantined=>super::QUARANTINED,
         RegistrationState::Registered if !authorized=>"Register again to provision this user's credential over authenticated XPC",
         RegistrationState::Registered=>"Registered helper and application code identities verified",
         RegistrationState::NotRegistered=>"Helper is not registered",
@@ -75,17 +79,39 @@ pub(super) async fn status() -> Result<HelperStatus> {
 }
 pub(super) async fn register() -> Result<HelperStatus> {
     bundled()?;
-    unsafe { service().registerAndReturnError() }
-        .map_err(|e| HelperError::Authorization(e.to_string()))?;
-    if unsafe { service().status() } == SMAppServiceStatus::Enabled {
-        transport::exchange(
-            transport::Message::Bootstrap,
-            &CancellationToken::new(),
-            Duration::from_secs(10),
-        )
-        .await?;
+    let registered = unsafe { service().registerAndReturnError() };
+    // Registering again after the approval reports an error too, so the state decides.
+    match after_register(registered.is_ok(), unsafe { service().status() }) {
+        AfterRegister::Bootstrap => {
+            transport::exchange(
+                transport::Message::Bootstrap,
+                &CancellationToken::new(),
+                Duration::from_secs(10),
+            )
+            .await?;
+        }
+        AfterRegister::ReportStatus => {}
+        AfterRegister::Fail => {
+            registered.map_err(|e| HelperError::Authorization(e.to_string()))?;
+        }
     }
     status().await
+}
+#[derive(Debug, PartialEq, Eq)]
+enum AfterRegister {
+    /// The service may run: give this user a credential.
+    Bootstrap,
+    /// The status tells the user what is left to do.
+    ReportStatus,
+    Fail,
+}
+fn after_register(registered: bool, status: SMAppServiceStatus) -> AfterRegister {
+    match status {
+        SMAppServiceStatus::Enabled => AfterRegister::Bootstrap,
+        SMAppServiceStatus::RequiresApproval => AfterRegister::ReportStatus,
+        _ if registered => AfterRegister::ReportStatus,
+        _ => AfterRegister::Fail,
+    }
 }
 pub(super) async fn remove() -> Result<HelperStatus> {
     bundled()?;
@@ -119,16 +145,7 @@ pub(super) async fn remove() -> Result<HelperStatus> {
         }
         return Err(error);
     }
-    let result = status().await;
-    if result.is_err() && prepared {
-        let _ = transport::exchange(
-            transport::Message::AbortRemoval,
-            &CancellationToken::new(),
-            Duration::from_secs(5),
-        )
-        .await;
-    }
-    result
+    status().await
 }
 pub(super) fn load_secret() -> Result<[u8; 32]> {
     credentials::read(unsafe { libc::geteuid() })
@@ -162,4 +179,23 @@ pub(super) fn run(_service_context: HelperServer) -> Result<()> {
         .build()
         .map_err(|e| HelperError::transport("start helper runtime", e))?
         .block_on(transport::serve())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registering_again_after_the_approval_continues_the_setup() {
+        use SMAppServiceStatus as Status;
+        let bootstrap = AfterRegister::Bootstrap;
+        assert_eq!(after_register(false, Status::Enabled), bootstrap);
+        assert_eq!(after_register(true, Status::Enabled), bootstrap);
+        for registered in [false, true] {
+            let next = after_register(registered, Status::RequiresApproval);
+            assert_eq!(next, AfterRegister::ReportStatus);
+        }
+        let failed = after_register(false, Status::NotRegistered);
+        assert_eq!(failed, AfterRegister::Fail);
+    }
 }

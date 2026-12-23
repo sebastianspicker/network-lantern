@@ -1,9 +1,8 @@
 ---
-exclude_paths:
-  - "package-lock.json"
-  - "**/package-lock.json"
 engines:
   lizard:
-    # Generated lockfile; kept out of Lizard only so Trivy still scans it.
+    # Generated lockfiles; kept out of Lizard only so Trivy still scans them.
     exclude_paths:
       - "Cargo.lock"
+      - "package-lock.json"
+      - "**/package-lock.json"

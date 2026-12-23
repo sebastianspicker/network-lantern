@@ -16,8 +16,12 @@ service with this fixed command line:
 "<absolute deployment directory>\network-lantern-helper.exe" --service
 ```
 
+Windows does not start the service after a restart, and the application user may not
+start it. Register the helper again to do so.
+
 The application itself stays unelevated. It talks to the helper through the
-local-only `\\.\pipe\NetworkLantern.Helper.v1` named pipe. The pipe ACL admits
+local-only named pipe `\\.\pipe\ProtectedPrefix\Administrators\NetworkLantern.Helper.v1`,
+a prefix under which only administrators can create pipes. The pipe ACL admits
 LocalSystem, built-in administrators, and the registered user SID. Each operation
 also uses the per-user HMAC credential stored below
 `%ProgramData%\NetworkLanternHelper\clients`; the user gets read-only access to
@@ -32,7 +36,8 @@ the service, an administrator must remove such stale state before registering ag
 Removal first reserves the service's operation admission slot. It refuses while
 work is active, then launches the fixed `--remove-service` mode through UAC. The
 elevated remover stops and deletes the SCM service before deleting the bounded
-owner and credential files. No registration or removal path accepts an executable
+owner and credential files. A tuning change that has begun is not cut short: it
+completes or rolls back, and removal is refused until then. No registration or removal path accepts an executable
 path, registry path, shell command, or extra service argument.
 
 Development builds normally lack an Authenticode signature, so they cannot be

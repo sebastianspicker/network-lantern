@@ -126,8 +126,7 @@ pub(crate) fn validate_parameters(parameters: &Value) -> Result<()> {
     {
         crate::application::resolve_workflow(
             crate::workflow::Workflow::Triage,
-            parameters,
-            &json!({}),
+            std::slice::from_ref(parameters),
             true,
         )?;
     } else {

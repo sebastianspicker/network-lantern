@@ -23,7 +23,7 @@ function Open-ThroughputFolderOrFile {
     [string]$Path
   )
 
-  $openerPath = [System.IO.Path]::GetFullPath($Path)
+  $openerPath = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($Path)
   $openerCommand = if ($IsWindows) { 'explorer.exe' } elseif ($IsMacOS) { 'open' } else {
     $xdgOpen = Get-Command 'xdg-open' -ErrorAction SilentlyContinue
     if ($xdgOpen) { $xdgOpen.Source } else { $null }

@@ -79,7 +79,7 @@
             <div class="field budget-field">
               <label for="max-tests">Maximum tests</label>
               <input id="max-tests" name="maxTests" type="number" min="0" max="1000000" step="1" value="0" aria-describedby="budget-hint max-tests-error">
-              <p class="field-note" id="budget-hint">0 means no limit. The default matrix plans up to 1,145 tests; set a limit on shared links.</p>
+              <p class="field-note" id="budget-hint">0 means no limit. The default matrix plans up to 1,145 tests; a limit below the planned count rejects the plan.</p>
               <p class="field-error" id="max-tests-error" hidden></p>
             </div>
           </fieldset>
@@ -108,7 +108,7 @@
             <pre id="command-preview" tabindex="0" aria-label="Generated dry-run command"><code></code></pre>
           </div>
           <p id="copy-status" class="copy-status" role="status" aria-live="polite"></p>
-          <p class="plan-foot"><code>--dry-run</code> is always included. Run reviewed commands from a trusted checkout; the CLI's own preview is the authority for test counts, durations and budgets.</p>
+          <p class="plan-foot"><code>--dry-run</code> is always included. Run reviewed commands from a trusted checkout; the CLI's own preview is the authority for test counts, durations and budgets. Quoting is for bash, zsh and PowerShell 7.3+, not Windows PowerShell 5.1 or cmd.exe.</p>
           <p class="context-note" id="context-note"></p>
           <a class="text-link workflow-guide" id="workflow-guide" href="https://github.com/sebastianspicker/network-lantern/blob/main/docs/architecture.md#workflow-composition">Read the workflow guide <span aria-hidden="true">↗</span></a>
         </section>

@@ -39,12 +39,12 @@ const runStrip = `
   <section id="run-strip" class="run-strip" aria-label="Active measurement" hidden>
     <span class="lamp-indicator" aria-hidden="true"></span>
     <div><strong id="run-title" role="status"></strong><p id="run-count"></p></div>
-    <progress id="run-progress"></progress>
+    <progress id="run-progress" aria-label="Run progress"></progress>
     <div class="run-actions">
       <button id="cancel" class="danger">Cancel run</button>
       <button id="open-run" class="secondary" hidden>Open report</button>
     </div>
-    <details class="run-log"><summary>Recent activity</summary><pre id="run-logs" tabindex="0"></pre></details>
+    <details class="run-log"><summary>Recent activity</summary><pre id="run-logs" tabindex="0" role="region" aria-label="Recent activity log"></pre></details>
     <p id="run-error" class="error" role="alert"></p>
   </section>`;
 
@@ -94,7 +94,7 @@ const throughputFields = `
       ${select('protocol', 'Protocol', ['Both', 'TCP', 'UDP'])}
     </div>
     ${field('max-tests', 'Maximum tests', '0', 'number', { min: '0', max: '1000000', required: true })}
-    <p class="hint">0 means no limit. The default matrix plans up to 1,145 tests, so set a limit on shared links.</p>
+    <p class="hint">0 means no limit. The default matrix plans up to 1,145 tests; a limit below the planned count rejects the plan.</p>
   </fieldset>`;
 
 const tuningFields = `
@@ -153,7 +153,7 @@ const measurement = `
       <p id="plan-state" role="status">Configure your workflow and review its plan.</p>
       <div id="plan-error" class="error" role="alert"></div>
       <div id="plan-summary"></div>
-      <details id="plan-details" hidden><summary>Resolved plan (JSON)</summary><pre id="plan-json" tabindex="0"></pre></details>
+      <details id="plan-details" hidden><summary>Resolved plan (JSON)</summary><pre id="plan-json" tabindex="0" role="region" aria-label="Resolved plan JSON"></pre></details>
       <div class="start-area">
         <button id="start" class="lamp" disabled>Start reviewed run</button>
         <p class="hint">Starting sends network traffic or performs the selected tuning action.</p>
@@ -177,7 +177,7 @@ const profiles = `
     <div class="library-grid">
       <div class="index-column"><h3>Saved profiles</h3><ul id="profile-list" class="item-list"></ul></div>
       <form id="profile-form">
-        ${field('profile-name', 'Name', '', 'text', { required: true, maxlength: '128' })}
+        ${field('profile-name', 'Name', '', 'text', { required: true, maxlength: '128', placeholder: 'Profile name' })}
         ${select('profile-flow', 'Load into workflow', profileFlowOptions)}
         <label class="field" for="profile-json">
           <span id="profile-json-label">Parameters (JSON object)</span><textarea id="profile-json" rows="12" spellcheck="false">{}</textarea>
@@ -187,8 +187,11 @@ const profiles = `
           <button id="use-profile" type="button" class="secondary">Load into workflow</button>
           <button id="delete-profile" type="button" class="danger">Delete</button>
         </div>
-        <p id="delete-confirm" class="confirm" hidden><span>Delete this saved profile? This cannot be undone.</span><button type="button" id="confirm-delete" class="danger">Confirm deletion</button>
-          <button type="button" id="keep-profile" class="secondary">Keep profile</button>
+        <p id="delete-confirm" class="confirm" hidden><span id="delete-text"></span><button type="button" id="confirm-delete" class="danger" aria-describedby="delete-text">Confirm deletion</button>
+          <button type="button" id="keep-profile" class="secondary" aria-describedby="delete-text">Keep profile</button>
+        </p>
+        <p id="overwrite-confirm" class="confirm" hidden><span id="overwrite-text"></span><button type="button" id="confirm-overwrite" class="danger" aria-describedby="overwrite-text">Overwrite profile</button>
+          <button type="button" id="keep-existing" class="secondary" aria-describedby="overwrite-text">Keep existing</button>
         </p>
       </form>
     </div>
@@ -203,7 +206,7 @@ const reportDetail = `
       <button id="rows-next" class="secondary compact">Next measurements</button>
       <span id="rows-page" class="page-label"></span>
     </div>
-    <pre id="report-rows" tabindex="0"></pre>
+    <pre id="report-rows" tabindex="0" role="region" aria-label="Report measurements"></pre>
     <h3>Compare and export</h3>
     <div class="two">
       ${field('baseline-path', 'Baseline report path')}
@@ -213,7 +216,7 @@ const reportDetail = `
       <button id="compare" class="secondary">Compare with baseline</button>
       <button id="export" class="secondary">Export JSON</button>
     </div>
-    <pre id="comparison" tabindex="0" hidden></pre>
+    <pre id="comparison" tabindex="0" role="region" aria-label="Comparison with baseline" hidden></pre>
   </section>`;
 
 const reports = `

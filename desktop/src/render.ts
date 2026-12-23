@@ -38,7 +38,10 @@ function manifestEntry(entry: PlanEntry): string {
 // A workflow plan lists its capability steps; a single-capability plan is its own step.
 export function planSummary(result: Json): string {
   const steps = (result.steps as Json[] | undefined) || [result];
-  const warnings = ((result.warnings as string[]) || []).map(warning => `<p class="notice" data-tone="alert">${e(warning)}</p>`);
+  // Steps show their own warnings; only the others follow the list.
+  const shown = new Set(steps.flatMap(step => (step.warnings as string[]) || []));
+  const warnings = ((result.warnings as string[]) || []).filter(warning => !shown.has(warning))
+    .map(warning => `<p class="notice" data-tone="alert">${e(warning)}</p>`);
   return `<ol class="manifest">${steps.map(step => manifestEntry(planEntry(step))).join('')}</ol>${warnings.join('')}`;
 }
 
@@ -57,7 +60,8 @@ export function runList(runs: RunsPage['runs']): string {
       `<td><span class="status" data-status="${e(status || 'unavailable')}">${e(label)}</span></td>`,
       `<td class="figure">${e(item.summary?.total ?? 'Unavailable')}</td>`,
     ];
-    const action = incomplete ? '' : `<button class="secondary compact" data-report="${e(item.path)}">Open</button>`;
+    const name = `Open report ${item.summary?.timestamp || item.path}`;
+    const action = incomplete ? '' : `<button class="secondary compact" data-report="${e(item.path)}" aria-label="${e(name)}">Open</button>`;
     return `<tr>${cells.join('')}<td class="row-action">${action}</td></tr>`;
   }).join('');
 }

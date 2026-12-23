@@ -2,6 +2,121 @@
 
 ## Unreleased
 
+Entries that mention Pester, architecture tests, planner tests or files under
+`tests/` describe the private test suites.
+
+### Correctness and reliability fixes (2026-12-23)
+
+Rust CLI and engines:
+
+- Workflow settings: a later layer now always wins, also when the layers spell a key
+  differently. `workflow path --target` probes that host instead of the default ones,
+  and `--target` follows the selected protocols or trace types instead of forcing
+  IPv4.
+- Path traces keep the destination row when one early reply arrives, end at a
+  destination that only rejects probes, and send their first probes in parallel.
+  Traces honour `protocols`. The basic MTU1400_DF round now forbids fragmentation for
+  IPv6 as well, or says that the socket cannot. A trace that the destination never
+  answered adds a warning.
+- DNS: a failing name server no longer counts as "no name", scoped IPv6 name servers
+  are used, and AS traces no longer send private hop addresses to Team Cymru.
+- Throughput: a UDP test that loses every datagram reports 100 % loss instead of
+  none; a full send queue on macOS no longer aborts a test; loss excludes the warm-up
+  when the server reports it; a busy or restarting server is retried for two seconds;
+  a server that ends the test is reported at once; link-local IPv6 servers work.
+- A UDP result says when the server saw much less than was sent, because loss after the
+  last datagram it saw is not counted.
+- The UDP ramp stops when loss exceeds the threshold, not when it equals it, and
+  after a failed step. Legacy UDP rates without a suffix are read as Mbit/s.
+- A cancelled measurement counts as skipped instead of succeeded or failed, and a
+  measurement counts only once its record is written.
+- Live runs print where results are saved and, in a terminal, how far they are. Plan
+  warnings are logged. A second Ctrl-C stops at once, and SIGHUP saves the run and
+  exits with 129, except under `nohup`.
+- As root, a relative output folder is refused. File errors name the file. Results
+  can be saved to volumes without full-flush support, such as network shares.
+- Reports: an export named `summary.json` keeps its measurements, interrupted runs
+  can be shown and exported by their directory, and `runs compare` no longer panics
+  on extreme counts.
+- Help and usage errors print as plain text unless `--json` is given.
+- Path and tuning commands refuse measurement flags they do not use, such as `--port`.
+  A missing `--config` file exits with 11, and incomplete output with 1.
+- `doctor` recognises a registered helper.
+
+Rust Windows tuning and helper (not yet run on a Windows or Linux host):
+
+- Backup works on hosts with RSC-capable adapters, finds the adapters that are up,
+  keeps all values of a NIC property, and reads and writes application paths with
+  `&`, `'` or `_x`. Legacy backups with RSC data are accepted.
+- Apply changes only policies for the ports and applications in the reviewed plan, and
+  refuses a backup that lacks the QoS policies or the power plan. Failed QoS changes are
+  undone policy by policy, and messages name what could not be brought back.
+- Application policies no longer make later tuning actions fail.
+- Restore no longer writes the SystemProfile and AFD values, writes back only the NIC
+  settings that Apply changes, and writes NIC, RSC and QoS settings only where they
+  differ. A missing power plan is a warning.
+- Verify checks what a policy matches, covers requested applications, and reads the
+  real state also with `dryRun`.
+- The default backup folder below `%ProgramData%` is accepted: parent folders may let
+  others create entries, but not delete, change permissions or take ownership. This now
+  covers single users, too.
+- A component that ends with `Warn` makes the result unsuccessful, so the CLI exits with 1.
+- A backup folder with other files in it is refused before it is replaced. An
+  interrupted Backup is repaired by the next action, and leftover folders are named.
+  Only folders the tool created itself can be deleted.
+- Backup folders spelled with a trailing dot or a short name such as `PROGRA~1` are
+  checked like their full names.
+- Helper: installation on Windows, credential access on Linux and registration after
+  approval on macOS no longer fail. Cancelling does not cut a tuning change short, an
+  interrupted removal can be repeated or ends after 150 seconds, and other local
+  processes can no longer use up the macOS connection slots.
+- Helper: each Linux user has a runtime folder of their own, `/run/network-lantern/<uid>`,
+  and the Windows pipe has a name only administrators can create. Install the new unit
+  file and register again. The Windows installer reports why it failed.
+
+Desktop and planner:
+
+- Quitting from the macOS menu or Dock saves the active run first.
+- Saving over an existing profile asks for confirmation. A loaded workflow profile
+  applies only while it is in Additional settings.
+- The tuning plan shows ports, DSCP, application paths, power plan and backup folder.
+  Exports report the full path of the file.
+- The planner rejects a test limit below the planned count, accepts only real IPv6
+  addresses, including ones with a zone, and names the shells its quoting works in.
+- Keyboard focus, accessible names and the activity log were improved.
+
+PowerShell and Bash:
+
+- Windows tuning: Backup can export the registry keys again. A backup with a failed
+  component is not published, a failed read leaves the previous backup untouched, and
+  Apply refuses a backup without the state it needs. Restore changes only the NIC
+  properties Apply changes, and a missing adapter no longer blocks the rest. Apply no
+  longer also changes properties such as `AdvancedEEE` when it means `*EEE`. Application
+  paths must be absolute local `.exe` paths. A relative `-BackupFolder` works in an
+  elevated prompt.
+- Throughput: UDP loss and jitter are read from the receiver's figures. Long or
+  many-stream tests are no longer cut off at 1 MiB of output. IPv4 runs pass `-4`.
+  The window loads all settings of a profile and refuses to save invalid ones.
+- Throughput: elevated runs work without a profile. An invalid profile in strict mode
+  and an invalid UDP rate exit with 11, and result files that could not be written with
+  14. `FailureBreakdown` in the summary is always a list.
+- Path: Ping fails without an echo reply, Ctrl+C works while a tool runs, and
+  `ping`, `tracert` and `pathping` start from the Windows system folder.
+- Comma-separated lists work with `pwsh -File`. Relative output and backup folders
+  are resolved against the current PowerShell location. Workflow profile keys with
+  the wrong casing warn.
+- Bash: works on Bash 4.0 to 4.3 again, rejects multi-line lists, and requires
+  `MTR_TIMEOUT_SECONDS` from 1 to 86400.
+
+Gate and dependencies:
+
+- The secret scan finds PKCS#8 and PGP private keys and more API key formats, scans
+  files with non-ASCII names, and fails when it cannot list or read files.
+- `serde_json`, `url`, `rustix`, `serde` and `pin-project-lite` are updated to
+  versions without known advisories, and `quick-xml` to 0.42.
+- Every pull request runs the Ubuntu lint and Rust jobs.
+- The prerequisite check covers `make` and Node.js 22.12.
+
 ### Repository audit fixes (2026-11-01)
 
 - Windows tuning (Rust and PowerShell): Apply keeps an existing verified backup

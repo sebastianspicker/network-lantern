@@ -5,7 +5,7 @@ use super::{
 use crate::{Result, TuningError};
 use rand::RngCore;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
 };
@@ -68,7 +68,9 @@ impl BackupBundle {
         };
         parent_directory.assert_path()?;
         parent_directory.sync()?;
-        crate::native::protect_directory(&path)?;
+        // On Windows a held parent would block the rename that starts a cleanup.
+        drop(parent_directory);
+        crate::native::validate_staging_path(&path)?;
         let mut nonce = [0_u8; 32];
         rand::rng().fill_bytes(&mut nonce);
         let sentinel_path = path.join(".restore-session");
@@ -257,18 +259,16 @@ impl Drop for StagedBackup {
 }
 
 fn create_private_dir(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    return crate::native::create_protected_directory(path);
     #[cfg(unix)]
-    let builder = {
+    {
         use std::os::unix::fs::DirBuilderExt;
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder
-    };
-    #[cfg(not(unix))]
-    let builder = fs::DirBuilder::new();
-    builder
-        .create(path)
-        .map_err(|source| TuningError::io("create restore staging directory", source))
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .map_err(|source| TuningError::io("create restore staging directory", source))
+    }
 }
 
 fn create_private_file(path: &Path) -> Result<File> {
@@ -361,7 +361,9 @@ mod tests {
     #[test]
     fn early_staging_failure_removes_only_the_owned_partial_tree() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("partial");
+        let path = temp
+            .path()
+            .join(format!("NetworkLantern-Restore-{}", "0".repeat(32)));
         create_private_dir(&path).unwrap();
         let guard = CleanupGuard {
             path: path.clone(),

@@ -19,7 +19,6 @@ concurrency:
 jobs:
   path-lint-test:
     name: Path lint and tests
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

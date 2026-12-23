@@ -1,6 +1,6 @@
 //! Throughput connectivity checks, separately recorded from throughput measurements.
 use crate::{IpVersion, SuiteConfig};
-use lantern_contracts::{Error, ErrorCategory, Result};
+use lantern_contracts::{Error, ErrorCategory};
 use lantern_packet::AddressFamily;
 use lantern_path_io::{RoundParameters, SampleStatus};
 use serde_json::{Value, json};
@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 pub async fn preflight_check(
     config: &SuiteConfig,
     cancel: &CancellationToken,
-) -> Result<(IpAddr, Value)> {
+) -> Result<(IpAddr, Value), Error> {
     let child = cancel.child_token();
     let _guard = child.clone().drop_guard();
     let families = match config.ip_version {
@@ -23,17 +23,18 @@ pub async fn preflight_check(
     let mut attempts = Vec::new();
     let mut prerequisite_error = None;
     for family in families {
-        let address = tokio::select! {_ = child.cancelled()=>return Err(cancelled()), value=tokio::time::timeout(timeout,lantern_path_io::resolve_target(&config.target,family,&child))=>match value {
+        let address = tokio::select! {_ = child.cancelled()=>return Err(cancelled()), value=tokio::time::timeout(timeout,lantern_path_io::resolve_target_scoped(&config.target,family,&child))=>match value {
             Ok(Ok(address))=>address,
-            error=>{attempts.push(format!("{family:?}: {error:?}"));continue;}
+            Ok(Err(error))=>{attempts.push(error.to_string());continue;}
+            Err(_)=>{attempts.push(format!("{family:?} name resolution timed out after {} ms",config.connect_timeout_ms));continue;}
         }};
         if !config.skip_reachability_check {
             let token = child.clone();
             let samples = tokio::task::spawn_blocking(move || {
-                lantern_path_io::ping(
+                lantern_path_io::ping_scoped_with_ttl(
                     address,
                     1,
-                    128,
+                    Some(128),
                     &parameters(32, false, Duration::from_secs(4)),
                     &token,
                 )
@@ -54,7 +55,7 @@ pub async fn preflight_check(
                     continue;
                 }
                 result => {
-                    attempts.push(format!("{family:?} ICMP: {result:?}"));
+                    attempts.push(format!("ICMP to {}: {}", address.ip(), describe(result)));
                     continue;
                 }
             }
@@ -65,7 +66,7 @@ pub async fn preflight_check(
     if child.is_cancelled() {
         return Err(cancelled());
     }
-    let address =
+    let mut target =
         selected.ok_or_else(|| {
             prerequisite_error.unwrap_or_else(|| Error::new(
             ErrorCategory::Connectivity,
@@ -75,21 +76,26 @@ pub async fn preflight_check(
             ),
         ))
         })?;
-    if !lantern_path_io::test_tcp(address, config.port, timeout, &child)
+    let address = target.ip();
+    target.set_port(config.port);
+    if !lantern_path_io::test_tcp_scoped(target, timeout, &child)
         .await
-        .map_err(|e| Error::new(ErrorCategory::Connectivity, e.to_string()))?
+        .map_err(|e| Error::new(ErrorCategory::Connectivity, format!("{target}: {e}")))?
     {
         return Err(Error::new(
             ErrorCategory::Connectivity,
-            "iperf3 TCP port is not reachable",
+            format!(
+                "iperf3 TCP port {} on {address} is not reachable; check that the server is running and the port is not blocked",
+                config.port
+            ),
         ));
     }
     let trace_token = child.child_token();
     let _trace_guard = trace_token.clone().drop_guard();
     let token = trace_token.clone();
     let trace = tokio::task::spawn_blocking(move || {
-        lantern_path_io::trace(
-            address,
+        lantern_path_io::trace_scoped(
+            target,
             1,
             &parameters(32, false, Duration::from_secs(1)),
             &token,
@@ -97,7 +103,11 @@ pub async fn preflight_check(
     });
     let trace = tokio::select! {_ = child.cancelled()=>return Err(cancelled()), value=tokio::time::timeout(Duration::from_secs(10),trace)=>match value {
         Ok(Ok(Ok(hops)))=>json!({"hops":hops}),
-        result=>{trace_token.cancel();json!({"error":format!("{result:?}")})}
+        result=>{trace_token.cancel();json!({"error":match result {
+            Ok(Ok(Err(error)))=>error.to_string(),
+            Ok(Err(error))=>error.to_string(),
+            _=>"trace timed out after 10 s".into(),
+        }})}
     }};
     let mut mtu = Vec::new();
     if !config.disable_mtu_probe {
@@ -107,16 +117,16 @@ pub async fn preflight_check(
             }
             let size = *size;
             if address.is_ipv6() {
-                // Don't-fragment is only set for IPv4, so an oversized IPv6 probe would be fragmented locally and falsely succeed.
+                // The sizes are IPv4 payloads: 1472 bytes fill a 1500-byte packet there, but not with the longer IPv6 header.
                 mtu.push(json!({"payload_size":size,"succeeded":false,"error":"MTU probing is not supported for IPv6 targets"}));
                 continue;
             }
             let token = child.clone();
             let result = tokio::task::spawn_blocking(move || {
-                lantern_path_io::ping(
-                    address,
+                lantern_path_io::ping_scoped_with_ttl(
+                    target,
                     4,
-                    128,
+                    Some(128),
                     &parameters(usize::from(size), address.is_ipv4(), Duration::from_secs(4)),
                     &token,
                 )
@@ -143,6 +153,45 @@ fn parameters(payload_size: usize, dont_fragment: bool, timeout: Duration) -> Ro
         traffic_class: None,
     }
 }
+/// What an unanswered reachability ping observed, in words.
+fn describe(result: Result<Vec<lantern_path_io::Sample>, lantern_path_io::ProbeError>) -> String {
+    let samples = match result {
+        Ok(samples) => samples,
+        Err(error) => return error.to_string(),
+    };
+    match samples.first() {
+        Some(sample) if sample.status == SampleStatus::Timeout => "no reply within 4 s".into(),
+        Some(sample) => match sample.hop {
+            Some(hop) => format!("unreachable, reported by {hop}"),
+            None => "no route from this host".into(),
+        },
+        None => "no probe was sent".into(),
+    }
+}
 fn cancelled() -> Error {
     Error::new(ErrorCategory::Cancelled, "Connectivity checks cancelled")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_reachability_is_described_in_words() {
+        let sample = |status, hop: Option<&str>| lantern_path_io::Sample {
+            sequence: 0,
+            hop: hop.map(|hop| hop.parse().unwrap()),
+            elapsed_ms: None,
+            status,
+            next_hop_mtu: None,
+            mpls: Vec::new(),
+        };
+        let silent = describe(Ok(vec![sample(SampleStatus::Timeout, None)]));
+        assert_eq!(silent, "no reply within 4 s");
+        let rejected = describe(Ok(vec![sample(
+            SampleStatus::Unreachable,
+            Some("192.0.2.1"),
+        )]));
+        assert_eq!(rejected, "unreachable, reported by 192.0.2.1");
+    }
 }

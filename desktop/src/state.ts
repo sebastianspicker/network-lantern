@@ -9,7 +9,6 @@ interface AppState {
   // Fingerprint and request of the reviewed plan; empty when the preview is stale.
   previewKey: string;
   previewRequest: Request | null;
-  loadedWorkflowEnvelope: boolean;
   // Incremented whenever the preview is invalidated so late plan responses are ignored.
   generation: number;
   starting: boolean;
@@ -27,7 +26,6 @@ export const state: AppState = {
   run: null,
   previewKey: '',
   previewRequest: null,
-  loadedWorkflowEnvelope: false,
   generation: 0,
   starting: false,
   planning: false,

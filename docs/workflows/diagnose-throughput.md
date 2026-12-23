@@ -43,6 +43,10 @@ The default values are:
 | `ConnectTimeoutMs` | 60000 |
 | `MaxTotalTests` | `0` (unlimited) |
 
+Windows normally ignores the `IP_TOS` value that iperf3 sets for a DSCP class, so
+unless a Windows QoS policy marks the traffic, a Windows host sends every class
+unmarked and differences between classes are not an effect of marking.
+
 For TCP, the module tests transmit and receive directions, and adds
 bidirectional tests when the installed `iperf3` supports them. For UDP, it runs
 fixed transmit and receive tests plus a bandwidth ramp in both directions. The
@@ -115,7 +119,7 @@ default.
 | 11 | input or configuration validation failure |
 | 12 | missing or incompatible prerequisite |
 | 13 | connectivity check failure |
-| 14 | partial test failure or threshold breach |
+| 14 | partial test failure, threshold breach, or result files that could not be written |
 | 15 | all tests failed |
 | 16 | internal or unclassified failure |
 
@@ -193,9 +197,9 @@ beside their destination, flushed and closed before atomic replacement. A failed
 write leaves the existing file complete. This guarantee is per file, with no
 transaction across the set of run artifacts.
 
-Native output capture drains stdout and stderr concurrently, retaining at most
-1 MiB and 64 KiB respectively and discarding excess bytes until the streams
-finish. Exceeding either limit fails that measurement, even if the retained
+Native output capture drains stdout and stderr concurrently. It retains 1 MiB to
+10 MiB of stdout, depending on duration and streams, and 64 KiB of stderr, and
+discards excess bytes until the streams finish. Exceeding either limit fails that measurement, even if the retained
 prefix parses as JSON. Results expose `StdOutTruncated`, `StdErrTruncated`, and
 `NativeOutputTruncated` to flag capture overflow.
 

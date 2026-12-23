@@ -36,12 +36,23 @@ function Build-TestPlan {
   $dirsTcp = if ($Caps.BidirSupported) { 3 } else { 2 }
   $tcpPerDscp = if ($Protocol -eq 'UDP') { 0 } else { $dirsTcp * $nTcpStreams * $nTcpWindows }
   $udpFixedPerDscp = if ($Protocol -eq 'TCP' -or $SingleTest) { 0 } else { 2 }
-  $curMbps = ConvertTo-MbitPerSecond $UdpStart
-  $maxMbps = ConvertTo-MbitPerSecond $UdpMax
-  $requestedStepMbps = ConvertTo-MbitPerSecond $UdpStep
+  try {
+    $curMbps = ConvertTo-MbitPerSecond $UdpStart
+    $maxMbps = ConvertTo-MbitPerSecond $UdpMax
+    $requestedStepMbps = ConvertTo-MbitPerSecond $UdpStep
+    $stepMbps = [math]::Max($requestedStepMbps, 1)
+    $udpSatSteps = if ($Protocol -eq 'TCP' -or $SingleTest) { 0 } else { Get-Iperf3UdpSaturationStepCount -CurMbps $curMbps -MaxMbps $maxMbps -StepMbps $stepMbps }
+  }
+  catch {
+    Write-Iperf3Error -Message $_.Exception.Message -ErrorId 'NetworkLantern.Throughput.InputValidation'
+  }
   if ($requestedStepMbps -lt 1 -and $udpFixedPerDscp -gt 0) { Write-Warning "UdpStep '$UdpStep' is below 1 Mbps; using a 1 Mbps step." }
-  $stepMbps = [math]::Max($requestedStepMbps, 1)
-  $udpSatSteps = if ($Protocol -eq 'TCP' -or $SingleTest) { 0 } else { Get-Iperf3UdpSaturationStepCount -CurMbps $curMbps -MaxMbps $maxMbps -StepMbps $stepMbps }
+  if ($udpSatSteps -eq $script:MaxUdpSaturationIterations) {
+    $highestMbps = [decimal]$curMbps + ([decimal]($udpSatSteps - 1) * [decimal]$stepMbps)
+    if ($highestMbps + [decimal]$stepMbps -le [decimal]$maxMbps) {
+      Write-Warning "The UDP ramp is limited to $udpSatSteps steps: the highest rate tried is $highestMbps Mbps, below UdpMax '$UdpMax'. Increase UdpStep to reach it."
+    }
+  }
   $udpSatPerDscp = 2 * $udpSatSteps
   $runSingleUdp = [bool]($SingleTest -and $Protocol -eq 'UDP')
   $runTcp = if ($SingleTest) { $Protocol -ne 'UDP' } else { ($Protocol -eq 'TCP' -or $Protocol -eq 'Both') }
@@ -319,6 +330,11 @@ function Write-FinalOutputs {
   $runSummary = Build-RunSummary -Results $AllResultsList.ToArray() -TestCount $AllResultsList.Count -ParseErrorCount $parseErrorCount -Target $FinalResultObject.Target -Port $FinalResultObject.Port -Stack $FinalResultObject.Stack -Timestamp $Timestamp -OutDir $OutDir -StartedUtc $StartedUtc -CompletedUtc $CompletedUtc -ElapsedSeconds $ElapsedSeconds -Iperf3Version $Iperf3Version -ThresholdMinThroughputMbps $ThresholdMinThroughputMbps -ThresholdMaxLossPct $ThresholdMaxLossPct -ThresholdMaxJitterMs $ThresholdMaxJitterMs -Interruption $Interruption
   $runSummary.ArtifactStatus.Csv = $csvStatus
   $runSummary.ArtifactStatus.Json = $jsonStatus
+  # Lost measurements are no clean success, even if every test passed.
+  if ($runSummary.Status -eq 'Success' -and 'Warn' -in @($csvStatus, $jsonStatus)) {
+    $runSummary.Status = 'PartialFailure'
+    $runSummary.ExitCode = $script:ExitCodes.PartialFailure
+  }
   # Create the human-readable report first, but persist the summary JSON only
   # after every artifact status and supplemental path is final.
   $supplemental = Write-Iperf3SupplementalReports -RunSummary $runSummary -OutDir $OutDir -Timestamp $Timestamp -DeferSummaryJson

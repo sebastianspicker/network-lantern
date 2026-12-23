@@ -20,8 +20,8 @@ use windows::{
             },
             Wmi::{
                 IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices,
-                WBEM_FLAG_CREATE_ONLY, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
-                WBEM_FLAG_UPDATE_ONLY, WBEM_INFINITE, WbemLocator,
+                WBEM_FLAG_CREATE_ONLY, WBEM_FLAG_ENSURE_LOCATABLE, WBEM_FLAG_FORWARD_ONLY,
+                WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_FLAG_UPDATE_ONLY, WBEM_INFINITE, WbemLocator,
             },
         },
     },
@@ -38,7 +38,6 @@ pub(super) enum Value {
 }
 
 pub(super) struct Row {
-    object: IWbemClassObject,
     pub fields: BTreeMap<String, Value>,
 }
 
@@ -136,7 +135,8 @@ impl Session {
             self.services.ExecQuery(
                 &BSTR::from("WQL"),
                 &BSTR::from(query),
-                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                // Without ENSURE_LOCATABLE a partial SELECT may come back without a path.
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY | WBEM_FLAG_ENSURE_LOCATABLE,
                 None,
             )
         }
@@ -160,10 +160,12 @@ impl Session {
     }
 
     pub fn update(&self, row: &Row, values: &[(&str, Value)]) -> Result<()> {
-        put_values(&row.object, values)?;
+        // The row holds only the queried fields, so change them on the whole instance.
+        let object = self.get_object(required_path(row, "update provider instance")?)?;
+        put_values(&object, values)?;
         unsafe {
             self.services.PutInstance(
-                &row.object,
+                &object,
                 windows::Win32::System::Wmi::WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_UPDATE_ONLY.0),
                 None,
                 None,
@@ -264,8 +266,8 @@ impl Session {
                 None,
             )
         }
-        .map_err(|error| native("read provider class", error))?;
-        object.ok_or_else(|| provider_error("read provider class", "provider returned no class"))
+        .map_err(|error| native("read provider object", error))?;
+        object.ok_or_else(|| provider_error("read provider object", "provider returned nothing"))
     }
 }
 
@@ -308,10 +310,7 @@ fn collect(enumerator: IEnumWbemClassObject, fields: &[&str]) -> Result<Vec<Row>
                 values.insert((*field).into(), value);
             }
         }
-        rows.push(Row {
-            object,
-            fields: values,
-        });
+        rows.push(Row { fields: values });
         if rows.len() > 4096 {
             return Err(provider_error(
                 "enumerate native CIM provider",

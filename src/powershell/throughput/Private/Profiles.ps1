@@ -191,8 +191,8 @@ function Read-Iperf3ProfilesStore {
       Write-Warning "Profiles file is invalid JSON: $($Resolution.Path). Backed up to '$backupPath'. Starting with empty profile store."
     }
     catch {
-      Write-Verbose "Failed to back up corrupt profiles file: $($_.Exception.Message)"
-      Write-Warning "Profiles file is invalid JSON: $($Resolution.Path). Starting with empty profile store."
+      # Without a copy, an empty store would let the next save destroy every other profile.
+      Write-Iperf3Error -Message "Profiles file is invalid JSON and could not be backed up: $($Resolution.Path). $($_.Exception.Message) Repair or move the file and try again." -ErrorId 'NetworkLantern.Throughput.Prerequisite' -TargetObject $Resolution.Path
     }
     return @{
       version    = 1

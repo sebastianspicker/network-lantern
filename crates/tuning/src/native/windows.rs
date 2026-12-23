@@ -6,13 +6,14 @@ use crate::{
     TuningAction, TuningComponent, TuningError, TuningPlan, TuningResult,
     backup::{
         BackupManifestComponents, NicAdvancedRow, QosPolicySpec, RegistryBackup, RegistryValue,
-        RscRow,
+        RscRow, join_registry_values,
         persist::{self, DurableFile},
         publication::{self, PublicationFs},
-        sha256_upper,
+        sha256_upper, split_registry_values,
         trusted_io::{self, FileIdentity, TrustedDirectory},
     },
-    plan::valid_windows_exe,
+    native::PowerSaving,
+    qos::{self, ProviderPolicy, QosStore},
     validate_backup_bundle,
 };
 use chrono::Utc;
@@ -37,6 +38,7 @@ use windows_sys::{
             DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetSecurityDescriptorControl,
             GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION,
             PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+            SECURITY_ATTRIBUTES,
         },
         System::{
             Power::{PowerGetActiveScheme, PowerSetActiveScheme},
@@ -117,19 +119,32 @@ fn execute_after_qos_inventory(
     if plan.config.action == TuningAction::Verify {
         let mut verification =
             crate::verification::evaluate(&plan.config, &current_qos, inspect_local_qos_enabled());
-        verification.backup_folder = Some(backup_folder(plan)?);
+        verification.backup_folder = Some(backup_folder(plan));
         return Ok(verification);
     }
     let mut result = TuningResult::empty(&plan.config);
     result.managed_policies = managed_policies;
 
-    let folder = backup_folder(plan)?;
+    let primary = primary_backup_folder(plan);
+    let parent = primary
+        .parent()
+        .ok_or_else(|| TuningError::BackupInvalid("backup folder has no parent".into()))?;
+    if let Some(previous) =
+        publication::recover_interrupted(&WindowsPublicationFs, parent, &primary)?
+    {
+        result.warnings.push(format!(
+            "An interrupted backup had set the previous one aside; it was moved back from {}",
+            previous.display()
+        ));
+    }
+    let folder = backup_folder(plan);
     match plan.config.action {
         TuningAction::Backup => {
             let components = publish_backup(
                 &folder,
                 cim,
                 &current_qos,
+                &HashSet::new(),
                 cancellation,
                 &mut result.warnings,
             )?;
@@ -168,12 +183,21 @@ fn execute_after_qos_inventory(
                         &folder,
                         cim,
                         &current_qos,
+                        &HashSet::new(),
                         cancellation,
                         &mut result.warnings,
                     )?;
                     validate_backup_bundle(&folder)?
                 }
             };
+            crate::native::require_restorable(
+                &folder,
+                &bundle.manifest().components,
+                !qos::desired(&plan.config).is_empty(),
+                changes_power_plan(plan),
+            )?;
+            // The rollback stages its backup there, so it has to work before anything changes.
+            staging_parent()?;
             record_partial_backup(&bundle.manifest().components, &mut result);
             result
                 .components
@@ -194,33 +218,42 @@ fn execute_after_qos_inventory(
                         "apply rollback snapshot path collision".into(),
                     ));
                 }
-                publish_backup(&snapshot, cim, &current_qos, cancellation, &mut Vec::new())?;
+                // What the snapshot leaves out, Apply does not change either.
+                publish_backup(
+                    &snapshot,
+                    cim,
+                    &current_qos,
+                    &HashSet::new(),
+                    cancellation,
+                    &mut Vec::new(),
+                )?;
                 Some(snapshot)
             } else {
                 None
             };
             let rollback_source = snapshot.as_deref().unwrap_or(&folder);
-            if let Err(error) = apply_mutations(plan, cim, &current_qos, &bundle, &mut result) {
-                let rollback = stage_backup(rollback_source)
-                    .and_then(|staged| {
-                        restore_staged(
-                            &staged,
-                            cim,
-                            &CancellationToken::new(),
-                            &mut TuningResult::empty(&plan.config),
-                        )
-                    })
-                    .map_err(|error| {
-                        TuningError::BackupInvalid(format!(
-                            "{error}; the pre-Apply state is kept at {}",
-                            rollback_source.display()
-                        ))
-                    });
-                if rollback.is_ok()
-                    && let Some(snapshot) = &snapshot
-                {
-                    let _ = remove_snapshot(snapshot);
-                }
+            let undo = match &snapshot {
+                Some(snapshot) => &validate_backup_bundle(snapshot)?,
+                None => &bundle,
+            };
+            if let Err(error) = apply_mutations(plan, cim, &bundle, undo, &mut result) {
+                let kept = format!(
+                    "the pre-Apply state is kept at {}",
+                    rollback_source.display()
+                );
+                let rollback = match roll_back(plan, cim, rollback_source, &[]) {
+                    Ok(gaps) if gaps.is_empty() => {
+                        if let Some(snapshot) = &snapshot {
+                            let _ = remove_snapshot(snapshot);
+                        }
+                        Ok(gaps)
+                    }
+                    Ok(mut gaps) => {
+                        gaps.push(kept);
+                        Ok(gaps)
+                    }
+                    Err(error) => Err(TuningError::BackupInvalid(format!("{error}; {kept}"))),
+                };
                 return Err(TuningError::apply_rollback(error, rollback));
             }
             if let Some(snapshot) = &snapshot
@@ -246,6 +279,15 @@ fn execute_after_qos_inventory(
             } else {
                 Vec::new()
             };
+            if !staged
+                .expected_artifacts()
+                .contains(&ArtifactKind::TcpipQos)
+            {
+                result.warnings.push(
+                    "The backup does not contain \"Do not use NLA\", so that value was not restored; remove it by hand to undo local QoS marking"
+                        .into(),
+                );
+            }
             let current_qos = read_qos(cim, &restore_names)?;
             let quarantine = folder.with_file_name(format!(
                 "NetworkLantern-quarantine-{}",
@@ -256,22 +298,22 @@ fn execute_after_qos_inventory(
                     "restore quarantine path collision".into(),
                 ));
             }
+            // The backup may change adapters that are down now, so the snapshot covers them.
+            let mut gaps = Vec::new();
             publish_backup(
                 &quarantine,
                 cim,
                 &current_qos,
+                &staged_adapters(&staged)?,
                 cancellation,
-                &mut Vec::new(),
+                &mut gaps,
             )?;
-            let restore = restore_staged(&staged, cim, cancellation, &mut result);
+            let undo = validate_backup_bundle(&quarantine)?;
+            let restore = restore_staged(&staged, cim, cancellation, Some(&undo), &[], &mut result);
             if let Err(error) = restore {
-                let rollback = stage_backup(&quarantine).and_then(|staged| {
-                    restore_staged(
-                        &staged,
-                        cim,
-                        &CancellationToken::new(),
-                        &mut TuningResult::empty(&plan.config),
-                    )
+                let rollback = roll_back(plan, cim, &quarantine, &restore_names).map(|failed| {
+                    gaps.extend(failed);
+                    gaps
                 });
                 return Err(TuningError::restore_recovery(error, quarantine, rollback));
             }
@@ -285,52 +327,96 @@ fn execute_after_qos_inventory(
         TuningAction::Verify => unreachable!(),
     }
     result.backup_folder = Some(folder);
-    Ok(result)
+    Ok(crate::native::settle(result))
 }
 
+fn changes_power_plan(plan: &TuningPlan) -> bool {
+    plan.config.power_plan == PowerPlan::HighPerformance
+        || plan.config.profile == crate::TuningProfile::Measured
+}
+
+/// Changes only what `undo`, the state just before Apply, and the kept `bundle` can both
+/// bring back. `require_restorable` has checked the QoS policies and the power plan.
 fn apply_mutations(
     plan: &TuningPlan,
     cim: &Session,
-    current_qos: &[QosPolicySpec],
     bundle: &BackupBundle,
+    undo: &BackupBundle,
     result: &mut TuningResult,
 ) -> Result<()> {
-    // Like NIC power saving, change "Do not use NLA" only when the backup can restore it.
-    if bundle.manifest().components.tcpip_qos {
+    if bundle.manifest().components.tcpip_qos && undo.manifest().components.tcpip_qos {
         set_registry_string(TCPIP_QOS, "Do not use NLA", "1")?;
         result
             .components
             .insert(TuningComponent::LocalQos, ComponentStatus::Ok);
     } else {
         result.warnings.push(
-            "\"Do not use NLA\" was not changed because the backup cannot restore it; run the Backup action, then Apply again"
+            "\"Do not use NLA\" was not changed because the backup cannot restore it; run Restore, then Backup, then Apply again"
                 .into(),
         );
         result
             .components
             .insert(TuningComponent::LocalQos, ComponentStatus::Skipped);
     }
-    let desired = desired_qos(plan);
-    reconcile_qos(cim, current_qos, &desired, &[])?;
-    result.managed_policies = qos_names(&desired);
-    result
-        .components
-        .insert(TuningComponent::QosPolicies, ComponentStatus::Ok);
+    let desired = qos::desired(&plan.config);
+    if !desired.is_empty() {
+        let store = ProviderQos {
+            cim,
+            restore_names: &[],
+        };
+        result.managed_policies = qos::reconcile(&store, &desired, false)?;
+        result
+            .components
+            .insert(TuningComponent::QosPolicies, ComponentStatus::Ok);
+    }
     if plan.config.profile == crate::TuningProfile::Measured {
-        let status = disable_nic_power_saving(cim, bundle, &mut result.warnings)?;
+        let status = disable_nic_power_saving(cim, bundle, undo, &mut result.warnings)?;
         result
             .components
             .insert(TuningComponent::NicPowerSaving, status);
     }
-    if plan.config.power_plan == PowerPlan::HighPerformance
-        || plan.config.profile == crate::TuningProfile::Measured
-    {
-        set_power_plan(HIGH_PERFORMANCE)?;
-        result
-            .components
-            .insert(TuningComponent::PowerPlan, ComponentStatus::Ok);
+    if changes_power_plan(plan) {
+        let status = activate_power_plan(HIGH_PERFORMANCE, &mut result.warnings);
+        result.components.insert(TuningComponent::PowerPlan, status);
     }
     Ok(())
+}
+
+/// Restores a snapshot of the state before a failed action, which may have created the
+/// policies in `created`. Every component is tried; returns what the snapshot could not
+/// bring back.
+fn roll_back(
+    plan: &TuningPlan,
+    cim: &Session,
+    snapshot: &Path,
+    created: &[String],
+) -> Result<Vec<String>> {
+    let staged = stage_backup(snapshot)?;
+    let mut result = TuningResult::empty(&plan.config);
+    let token = CancellationToken::new();
+    restore_staged(&staged, cim, &token, None, created, &mut result)?;
+    Ok(result.warnings)
+}
+
+/// The adapters whose settings a staged backup restores.
+fn staged_adapters(staged: &StagedBackup) -> Result<HashSet<String>> {
+    let mut adapters = HashSet::new();
+    for kind in staged.expected_artifacts() {
+        match kind {
+            ArtifactKind::NicAdvanced => adapters.extend(
+                crate::backup::parse_nic_csv(&staged.read(kind)?)?
+                    .into_iter()
+                    .map(|row| row.adapter),
+            ),
+            ArtifactKind::NicRsc => adapters.extend(
+                crate::backup::parse_rsc_csv(&staged.read(kind)?)?
+                    .into_iter()
+                    .map(|row| row.name),
+            ),
+            _ => {}
+        }
+    }
+    Ok(adapters)
 }
 
 /// Validates and stages a backup folder; Restore and Apply rollback share this.
@@ -341,7 +427,7 @@ fn stage_backup(folder: &Path) -> Result<StagedBackup> {
 /// Removes a recovery snapshot this run published, only while it is still that bundle.
 fn remove_snapshot(snapshot: &Path) -> Result<()> {
     let identity = trusted_io::directory_identity(snapshot)?;
-    validate_backup_bundle(snapshot)?;
+    crate::backup::reject_foreign_files(snapshot, &validate_backup_bundle(snapshot)?)?;
     trusted_io::remove_owned_directory(snapshot, identity)
 }
 
@@ -349,59 +435,91 @@ fn qos_names(policies: &[QosPolicySpec]) -> Vec<String> {
     policies.iter().map(|policy| policy.name().into()).collect()
 }
 
+/// Writes a staged backup back. `undo` is the snapshot that can reverse this; without
+/// one this is itself the rollback, which tries every component before it fails.
+/// Policies in `known_policies` count as ours, whatever the backup lists.
 fn restore_staged(
     staged: &StagedBackup,
     cim: &Session,
     cancellation: &CancellationToken,
+    undo: Option<&BackupBundle>,
+    known_policies: &[String],
     result: &mut TuningResult,
 ) -> Result<()> {
     staged.verify()?;
+    let mut failures = Vec::new();
     for kind in staged.expected_artifacts() {
         check_cancel(cancellation)?;
-        staged.verify()?;
-        let mut status = ComponentStatus::Ok;
-        match kind {
-            ArtifactKind::SystemProfile => restore_registry(crate::backup::parse_registry_backup(
-                &staged.read(kind)?,
-                true,
-            )?)?,
-            ArtifactKind::AfdParameters => restore_registry(crate::backup::parse_registry_backup(
-                &staged.read(kind)?,
-                false,
-            )?)?,
-            ArtifactKind::TcpipQos => {
-                restore_registry(crate::backup::parse_tcpip_qos_backup(&staged.read(kind)?)?)?
+        match restore_component(
+            staged,
+            kind,
+            cim,
+            undo,
+            known_policies,
+            &mut result.warnings,
+        ) {
+            Ok(status) => {
+                result.components.insert(component(kind), status);
             }
-            ArtifactKind::QosPolicies => {
-                let desired = crate::backup::parse_qos_clixml(&staged.read(kind)?)?;
-                let restore_names = qos_names(&desired);
-                let current = read_qos(cim, &restore_names)?;
-                reconcile_qos(cim, &current, &desired, &restore_names)?;
-            }
-            ArtifactKind::NicAdvanced => {
-                status = restore_nic(
-                    cim,
-                    &crate::backup::parse_nic_csv(&staged.read(kind)?)?,
-                    &mut result.warnings,
-                )?
-            }
-            ArtifactKind::NicRsc => {
-                status = restore_rsc(
-                    cim,
-                    &crate::backup::parse_rsc_csv(&staged.read(kind)?)?,
-                    &mut result.warnings,
-                )?
-            }
-            ArtifactKind::PowerPlan => {
-                let bytes = staged.read(kind)?;
-                let value = std::str::from_utf8(&bytes)
-                    .map_err(|_| TuningError::BackupInvalid("power plan is not UTF-8".into()))?;
-                set_power_plan(value.trim())?;
-            }
+            Err(error) if undo.is_some() => return Err(error),
+            Err(error) => failures.push(error.to_string()),
         }
-        result.components.insert(component(kind), status);
     }
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(TuningError::BackupInvalid(failures.join("; ")))
+    }
+}
+
+fn restore_component(
+    staged: &StagedBackup,
+    kind: ArtifactKind,
+    cim: &Session,
+    undo: Option<&BackupBundle>,
+    known_policies: &[String],
+    warnings: &mut Vec<String>,
+) -> Result<ComponentStatus> {
+    if !kind.is_restored() {
+        return Ok(ComponentStatus::Skipped);
+    }
+    let bytes = staged.read(kind)?;
+    match kind {
+        // Not restored, see `is_restored`.
+        ArtifactKind::SystemProfile | ArtifactKind::AfdParameters => Ok(ComponentStatus::Skipped),
+        ArtifactKind::TcpipQos => {
+            if undo.is_some_and(|undo| !undo.manifest().components.tcpip_qos) {
+                warnings.push(
+                    "\"Do not use NLA\" was not restored because its current value could not be saved first"
+                        .into(),
+                );
+                return Ok(ComponentStatus::Warn);
+            }
+            restore_registry(crate::backup::parse_tcpip_qos_backup(&bytes)?)?;
+            Ok(ComponentStatus::Ok)
+        }
+        ArtifactKind::QosPolicies => {
+            let desired = crate::backup::parse_qos_clixml(&bytes)?;
+            let mut restore_names = qos_names(&desired);
+            restore_names.extend_from_slice(known_policies);
+            let store = ProviderQos {
+                cim,
+                restore_names: &restore_names,
+            };
+            qos::reconcile(&store, &desired, true)?;
+            Ok(ComponentStatus::Ok)
+        }
+        ArtifactKind::NicAdvanced => {
+            let rows = crate::backup::parse_nic_csv(&bytes)?;
+            restore_nic(cim, &rows, undo.is_none(), warnings)
+        }
+        ArtifactKind::NicRsc => restore_rsc(cim, &crate::backup::parse_rsc_csv(&bytes)?, warnings),
+        ArtifactKind::PowerPlan => {
+            let value = std::str::from_utf8(&bytes)
+                .map_err(|_| TuningError::BackupInvalid("power plan is not UTF-8".into()))?;
+            Ok(activate_power_plan(value.trim(), warnings))
+        }
+    }
 }
 
 fn component(kind: ArtifactKind) -> TuningComponent {
@@ -416,26 +534,43 @@ fn component(kind: ArtifactKind) -> TuningComponent {
     }
 }
 
-fn backup_folder(plan: &TuningPlan) -> Result<PathBuf> {
-    if let Some(folder) = &plan.config.backup_folder {
-        return Ok(folder.clone());
-    }
-    let base = std::env::var_os("ProgramData")
+fn program_data() -> PathBuf {
+    std::env::var_os("ProgramData")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    let current = base.join("NetworkLantern");
-    let legacy = base.join("NetworkDiagnosticsSuite");
-    if plan.config.action == TuningAction::Restore && !current.exists() && legacy.exists() {
-        Ok(legacy)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+}
+
+fn primary_backup_folder(plan: &TuningPlan) -> PathBuf {
+    plan.config
+        .backup_folder
+        .clone()
+        .unwrap_or_else(|| program_data().join("NetworkLantern"))
+}
+
+/// Restore falls back to the folder of the former product name when only that one holds
+/// a backup.
+fn backup_folder(plan: &TuningPlan) -> PathBuf {
+    let primary = primary_backup_folder(plan);
+    let legacy = program_data().join("NetworkDiagnosticsSuite");
+    let has_backup = |folder: &Path| folder.join("backup_manifest.json").exists();
+    if plan.config.action == TuningAction::Restore
+        && plan.config.backup_folder.is_none()
+        && !has_backup(&primary)
+        && has_backup(&legacy)
+    {
+        legacy
     } else {
-        Ok(current)
+        primary
     }
 }
 
+/// Saves the current state. NIC settings cover the physical adapters that are up, plus
+/// `more_adapters`.
 fn publish_backup(
     folder: &Path,
     cim: &Session,
     qos: &[QosPolicySpec],
+    more_adapters: &HashSet<String>,
     cancellation: &CancellationToken,
     warnings: &mut Vec<String>,
 ) -> Result<BackupManifestComponents> {
@@ -452,35 +587,63 @@ fn publish_backup(
         ".network-lantern-backup-{}",
         uuid::Uuid::new_v4().simple()
     ));
-    fs::create_dir(&staging).map_err(|source| TuningError::io("create backup staging", source))?;
+    create_protected_directory(&staging)?;
+    // Others may write to the parent. While it was empty, they could turn it into a link
+    // after the check above; with the new folder really inside, it can no longer become one.
+    let actual = fs::canonicalize(&staging)
+        .map_err(|source| TuningError::io("locate the new backup folder", source))?;
+    if !crate::native::is_same_path(&actual.to_string_lossy(), &staging.to_string_lossy()) {
+        return Err(TuningError::BackupInvalid(format!(
+            "the parent of the backup folder is a link: {} is really {}",
+            staging.display(),
+            actual.display()
+        )));
+    }
     let mut staging_guard = OwnedPublicationTree::new(staging.clone())?;
-    protect(&staging)?;
+    validate_protected(&staging)?;
 
     let result = (|| {
         let mut artifacts = BTreeMap::new();
-        artifacts.insert(
-            ArtifactKind::SystemProfile,
-            registry_export(SYSTEM_PROFILE_VALUES)?.into_bytes(),
-        );
-        artifacts.insert(
-            ArtifactKind::AfdParameters,
-            registry_export(AFD_VALUES)?.into_bytes(),
-        );
-        // A non-string "Do not use NLA" (e.g. REG_DWORD) cannot be restored as a string; leave
-        // it out of the backup rather than failing it, and Apply then leaves the value alone.
-        match registry_export(TCPIP_QOS_VALUES) {
-            Ok(export) => {
-                artifacts.insert(ArtifactKind::TcpipQos, export.into_bytes());
+        // A value of another type cannot be written back as it was, so it is left out
+        // of the backup rather than failing it.
+        for (kind, groups, label, consequence) in [
+            (
+                ArtifactKind::SystemProfile,
+                SYSTEM_PROFILE_VALUES,
+                "The SystemProfile export",
+                "it is for reference only",
+            ),
+            (
+                ArtifactKind::AfdParameters,
+                AFD_VALUES,
+                "The AFD export",
+                "it is for reference only",
+            ),
+            (
+                ArtifactKind::TcpipQos,
+                TCPIP_QOS_VALUES,
+                "\"Do not use NLA\"",
+                "Apply will not change it",
+            ),
+        ] {
+            match registry_export(groups) {
+                Ok(export) => {
+                    artifacts.insert(kind, export.into_bytes());
+                }
+                Err(TuningError::BackupInvalid(reason)) => warnings.push(format!(
+                    "{label} was not backed up ({reason}); {consequence}"
+                )),
+                Err(error) => return Err(error),
             }
-            Err(TuningError::BackupInvalid(reason)) => warnings.push(format!(
-                "\"Do not use NLA\" was not backed up ({reason}); Apply will not change it"
-            )),
-            Err(error) => return Err(error),
         }
-        artifacts.insert(ArtifactKind::QosPolicies, qos_xml(qos).into_bytes());
-        let physical_up = physical_up_adapters(cim)?;
-        let nic = nic_csv(cim, &physical_up, warnings)?;
-        let rsc = rsc_csv(cim, &physical_up, warnings)?;
+        artifacts.insert(
+            ArtifactKind::QosPolicies,
+            crate::backup::write_qos_clixml(qos).into_bytes(),
+        );
+        let mut adapters = physical_up_adapters(cim)?;
+        adapters.extend(more_adapters.iter().cloned());
+        let nic = nic_csv(cim, &adapters, warnings)?;
+        let rsc = rsc_csv(cim, &adapters, warnings)?;
         if !nic.is_empty() {
             artifacts.insert(ArtifactKind::NicAdvanced, nic);
         }
@@ -495,8 +658,8 @@ fn publish_backup(
             digests.insert(kind.file_name().into(), sha256_upper(bytes));
         }
         let components = BackupManifestComponents {
-            system_profile: true,
-            afd_parameters: true,
+            system_profile: artifacts.contains_key(&ArtifactKind::SystemProfile),
+            afd_parameters: artifacts.contains_key(&ArtifactKind::AfdParameters),
             tcpip_qos: artifacts.contains_key(&ArtifactKind::TcpipQos),
             qos_policies: true,
             nic_advanced: artifacts.contains_key(&ArtifactKind::NicAdvanced),
@@ -504,9 +667,7 @@ fn publish_backup(
             power_plan: true,
         };
         let manifest = BackupManifest {
-            // shortcut: stays 3 because `validate_backup_bundle` rejects schema > 3; both
-            // validators accept an explicit TcpipQos component here. Bump to 4 once the
-            // Rust validator ceiling is raised.
+            // Both engines accept an explicit TcpipQos component in schema 3 as well.
             schema_version: 3,
             tool_name: "network-lantern".into(),
             machine_name: std::env::var("COMPUTERNAME").ok(),
@@ -527,22 +688,20 @@ fn publish_backup(
         Ok(components)
     })();
     let components = result?;
-    let previous = parent.join(format!(
-        ".network-lantern-previous-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let previous =
+        publication::previous_path(parent, folder, &uuid::Uuid::new_v4().simple().to_string())?;
     let quarantine = parent.join(format!(
         ".network-lantern-failed-{}",
         uuid::Uuid::new_v4().simple()
     ));
-    publication::replace_verified(
+    warnings.extend(publication::replace_verified(
         &WindowsPublicationFs,
         parent,
         &staging,
         folder,
         &previous,
         &quarantine,
-    )?;
+    )?);
     staging_guard.disarm();
     Ok(components)
 }
@@ -563,7 +722,7 @@ fn record_partial_backup(components: &BackupManifestComponents, result: &mut Tun
 /// Reads our QoS policies; `restore_names` widens "ours" for Restore only.
 fn read_qos(cim: &Session, restore_names: &[String]) -> Result<Vec<QosPolicySpec>> {
     let rows = cim.query(
-        "MSFT_NetQosPolicySettingData",
+        QOS_CLASS,
         &[
             "__PATH",
             "Name",
@@ -576,142 +735,56 @@ fn read_qos(cim: &Session, restore_names: &[String]) -> Result<Vec<QosPolicySpec
     )?;
     let mut policies = Vec::new();
     for row in rows {
-        if let Some(policy) = parse_qos_row(&row, restore_names)? {
-            policies.push(policy);
+        let Some(name) = row.string("Name").filter(|name| !name.trim().is_empty()) else {
+            return Err(qos::inventory_error("QoS provider row is missing Name"));
+        };
+        if !crate::native::managed_qos_name(name, restore_names) {
+            continue;
         }
+        if row
+            .string("__PATH")
+            .is_none_or(|path| path.trim().is_empty())
+        {
+            return Err(qos::inventory_error(
+                "managed QoS provider row is missing __PATH",
+            ));
+        }
+        policies.push(qos::parse_policy(ProviderPolicy {
+            name,
+            app: row.string("AppPathNameMatchCondition"),
+            port: row.number("IPPortMatchCondition"),
+            protocol: row.number("IPProtocolMatchCondition"),
+            dscp: row.number("DSCPAction"),
+        })?);
     }
     Ok(policies)
 }
 
-fn reconcile_qos(
-    cim: &Session,
-    current: &[QosPolicySpec],
-    desired: &[QosPolicySpec],
-    restore_names: &[String],
-) -> Result<()> {
-    let rows = cim.query(
-        "MSFT_NetQosPolicySettingData",
-        &[
-            "__PATH",
-            "Name",
-            "IPProtocolMatchCondition",
-            "IPPortMatchCondition",
-            "AppPathNameMatchCondition",
-            "DSCPAction",
-        ],
-        None,
-    )?;
-    let mut managed = Vec::new();
-    for row in rows {
-        if parse_qos_row(&row, restore_names)?.is_some() {
-            managed.push(row);
-        }
+const QOS_CLASS: &str = "MSFT_NetQosPolicySettingData";
+
+struct ProviderQos<'a> {
+    cim: &'a Session,
+    restore_names: &'a [String],
+}
+
+impl QosStore for ProviderQos<'_> {
+    fn policies(&self) -> Result<Vec<QosPolicySpec>> {
+        read_qos(self.cim, self.restore_names)
     }
-    // Deletion and creation share one rollback: a failure in either restores `current`.
-    let mutation = managed
-        .iter()
-        .try_for_each(|row| cim.delete(row))
-        .and_then(|()| {
-            desired
-                .iter()
-                .try_for_each(|policy| create_qos(cim, policy))
-        });
-    if let Err(error) = mutation {
-        let _ = cim
-            .query("MSFT_NetQosPolicySettingData", &["__PATH", "Name"], None)
-            .map(|rows| {
-                rows.into_iter()
-                    .filter(|row| {
-                        row.string("Name").is_some_and(|name| {
-                            crate::native::managed_qos_name(name, restore_names)
-                        })
-                    })
-                    .for_each(|row| {
-                        let _ = cim.delete(&row);
-                    })
-            });
-        let rollback = current
+
+    fn delete(&self, name: &str) -> Result<()> {
+        self.cim
+            .query(QOS_CLASS, &["__PATH", "Name"], None)?
             .iter()
-            .try_for_each(|policy| create_qos(cim, policy));
-        if rollback.is_err() {
-            return Err(TuningError::Native {
-                operation: "rollback QoS policies",
-                code: -1,
-                message: format!("mutation failed: {error}; rollback failed"),
-            });
-        }
-        return Err(error);
+            .filter(|row| {
+                row.string("Name")
+                    .is_some_and(|found| found.eq_ignore_ascii_case(name))
+            })
+            .try_for_each(|row| self.cim.delete(row))
     }
-    Ok(())
-}
 
-fn parse_qos_row(row: &wmi::Row, restore_names: &[String]) -> Result<Option<QosPolicySpec>> {
-    let Some(name) = row.string("Name").filter(|name| !name.trim().is_empty()) else {
-        return Err(provider_inventory("QoS provider row is missing Name"));
-    };
-    if !crate::native::managed_qos_name(name, restore_names) {
-        return Ok(None);
-    }
-    if row
-        .string("__PATH")
-        .filter(|path| !path.trim().is_empty())
-        .is_none()
-    {
-        return Err(provider_inventory(
-            "managed QoS provider row is missing __PATH",
-        ));
-    }
-    let dscp = row
-        .number("DSCPAction")
-        .and_then(|value| u8::try_from(value).ok())
-        .filter(|value| *value <= 63)
-        .ok_or_else(|| {
-            provider_inventory("managed QoS policy has invalid or missing DSCPAction")
-        })?;
-    let app = row
-        .string("AppPathNameMatchCondition")
-        .filter(|value| !value.is_empty());
-    let port = row.number("IPPortMatchCondition");
-    let protocol = row.number("IPProtocolMatchCondition");
-    match (app, port, protocol) {
-        (Some(path), None, None) if valid_windows_exe(path) => {
-            Ok(Some(QosPolicySpec::app(name.into(), path.into(), dscp)))
-        }
-        (Some(_), _, _) => Err(provider_inventory(
-            "managed application QoS policy has an invalid path or conflicting match conditions",
-        )),
-        (None, Some(port), Some(protocol)) => {
-            let port = u16::try_from(port)
-                .ok()
-                .filter(|value| *value != 0)
-                .ok_or_else(|| provider_inventory("managed QoS policy has invalid port"))?;
-            let protocol = match protocol {
-                1 => "TCP",
-                2 => "UDP",
-                _ => {
-                    return Err(provider_inventory(
-                        "managed QoS policy protocol must be TCP or UDP",
-                    ));
-                }
-            };
-            Ok(Some(QosPolicySpec::port(
-                name.into(),
-                protocol.into(),
-                port,
-                dscp,
-            )))
-        }
-        _ => Err(provider_inventory(
-            "managed QoS policy has incomplete match conditions",
-        )),
-    }
-}
-
-fn provider_inventory(message: &str) -> TuningError {
-    TuningError::Native {
-        operation: "read QoS inventory",
-        code: -1,
-        message: message.into(),
+    fn create(&self, policy: &QosPolicySpec) -> Result<()> {
+        create_qos(self.cim, policy)
     }
 }
 
@@ -731,205 +804,221 @@ fn create_qos(cim: &Session, policy: &QosPolicySpec) -> Result<()> {
         values.push(("AppPathNameMatchCondition", Value::String(app_path.into())));
         values.push(("DSCPAction", Value::Number(i64::from(dscp))));
     }
-    cim.create("MSFT_NetQosPolicySettingData", &values)
+    cim.create(QOS_CLASS, &values)
 }
 
-fn desired_qos(plan: &TuningPlan) -> Vec<QosPolicySpec> {
-    let mut values = plan
-        .config
-        .udp_ports
-        .iter()
-        .map(|port| {
-            QosPolicySpec::port(
-                format!("NETWORK_LANTERN_QOS_PORT_{port}"),
-                "UDP".into(),
-                *port,
-                plan.config.dscp,
-            )
-        })
-        .collect::<Vec<_>>();
-    if plan.config.include_app_policies {
-        values.extend(
-            plan.config
-                .app_paths
-                .iter()
-                .enumerate()
-                .map(|(index, path)| {
-                    QosPolicySpec::app(
-                        format!("NETWORK_LANTERN_QOS_APP_{index}"),
-                        path.to_string_lossy().into(),
-                        plan.config.dscp,
-                    )
-                }),
-        );
-    }
-    values
+/// The only NIC settings that tuning changes, and therefore the only ones it restores.
+const POWER_SAVING_KEYWORDS: [&str; 3] = ["*EEE", "*GreenEthernet", "*PowerSavingMode"];
+
+type NicProperties = HashSet<(String, String)>;
+
+/// The (adapter, keyword) pairs a backup can restore; `None` without NIC data.
+fn restorable_properties(bundle: &BackupBundle) -> Result<Option<NicProperties>> {
+    let Some(bytes) = bundle.artifact(ArtifactKind::NicAdvanced) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        crate::backup::parse_nic_csv(bytes)?
+            .into_iter()
+            .filter(NicAdvancedRow::has_registry_value)
+            .map(|row| (row.adapter, row.registry_keyword))
+            .collect(),
+    ))
 }
 
-/// Changes only (adapter, keyword) pairs the effective backup can restore; `Warn` when
-/// any power-saving property was left unchanged for that reason.
+/// Switches NIC power saving off where both the backup and the rollback snapshot can
+/// restore it; `Warn` when a property was left on.
 fn disable_nic_power_saving(
     cim: &Session,
     bundle: &BackupBundle,
+    undo: &BackupBundle,
     warnings: &mut Vec<String>,
 ) -> Result<ComponentStatus> {
-    let Some(bytes) = bundle.artifact(ArtifactKind::NicAdvanced) else {
+    let (Some(backed_up), Some(undoable)) =
+        (restorable_properties(bundle)?, restorable_properties(undo)?)
+    else {
         warnings.push(
             "backup contains no NIC advanced properties; NIC power saving was not changed".into(),
         );
         return Ok(ComponentStatus::Warn);
     };
-    let backed_up = crate::backup::parse_nic_csv(bytes)?
-        .into_iter()
-        .filter(|row| !row.registry_keyword.is_empty())
-        .map(|row| (row.adapter, row.registry_keyword))
-        .collect::<HashSet<_>>();
     let adapters = physical_up_adapters(cim)?;
-    let rows = cim.query(
-        "MSFT_NetAdapterAdvancedPropertySettingData",
-        &["__PATH", "Name", "RegistryKeyword", "RegistryValue"],
-        None,
-    )?;
-    let keywords: HashSet<&str> = ["*EEE", "*GreenEthernet", "*PowerSavingMode"]
-        .into_iter()
-        .collect();
-    let mut skipped = 0;
-    for row in rows {
-        let (Some(name), Some(keyword)) = (row.string("Name"), row.string("RegistryKeyword"))
-        else {
-            continue;
-        };
-        if !adapters.contains(name) || !keywords.contains(keyword) {
-            continue;
-        }
-        if !backed_up.contains(&(name.to_owned(), keyword.to_owned())) {
-            skipped += 1;
-            continue;
-        }
-        cim.update(&row, &[("RegistryValue", Value::Strings(vec!["0".into()]))])?;
-    }
-    if skipped > 0 {
-        warnings.push(format!(
-            "{skipped} NIC power-saving properties are not in the backup and were not changed"
-        ));
-        return Ok(ComponentStatus::Warn);
-    }
-    Ok(ComponentStatus::Ok)
-}
-
-fn restore_nic(
-    cim: &Session,
-    desired: &[NicAdvancedRow],
-    warnings: &mut Vec<String>,
-) -> Result<ComponentStatus> {
     let rows = cim.query(
         "MSFT_NetAdapterAdvancedPropertySettingData",
         &[
             "__PATH",
             "Name",
-            "DisplayName",
             "RegistryKeyword",
-            "DisplayValue",
             "RegistryValue",
+            "ValidRegistryValues",
         ],
         None,
     )?;
     let mut skipped = 0;
-    for value in desired {
-        let Some(row) = rows.iter().find(|row| {
-            row.string("Name") == Some(value.adapter.as_str())
-                && ((!value.registry_keyword.is_empty()
-                    && row.string("RegistryKeyword") == Some(value.registry_keyword.as_str()))
-                    || (!value.display_name.is_empty()
-                        && row.string("DisplayName") == Some(value.display_name.as_str())))
-        }) else {
-            // The adapter or property is gone (e.g. backed up docked, restored undocked).
-            skipped += 1;
+    let mut status = ComponentStatus::Ok;
+    for row in rows {
+        let (Some(name), Some(keyword)) = (row.string("Name"), row.string("RegistryKeyword"))
+        else {
             continue;
         };
-        // Unchanged rows are skipped: rewriting resets adapters and would collapse
-        // multi-value properties to the single backed-up value.
-        if !value.registry_keyword.is_empty() {
-            if row
-                .strings("RegistryValue")
-                .and_then(|values| values.first())
-                == Some(&value.registry_value)
-            {
-                continue;
+        if !adapters.contains(name) || !POWER_SAVING_KEYWORDS.contains(&keyword) {
+            continue;
+        }
+        let property = (name.to_owned(), keyword.to_owned());
+        match crate::native::power_saving(
+            row.strings("RegistryValue").unwrap_or_default(),
+            row.strings("ValidRegistryValues").unwrap_or_default(),
+        ) {
+            PowerSaving::AlreadyOff => {}
+            PowerSaving::NotOffered => {
+                warnings.push(format!(
+                    "{keyword} on {name} was not changed because the driver offers no value 0"
+                ));
+                status = ComponentStatus::Warn;
             }
-            cim.update(
-                row,
-                &[(
-                    "RegistryValue",
-                    Value::Strings(vec![value.registry_value.clone()]),
-                )],
-            )?;
-        } else if row.string("DisplayValue") != Some(value.display_value.as_str()) {
-            cim.update(
-                row,
-                &[("DisplayValue", Value::String(value.display_value.clone()))],
-            )?;
+            PowerSaving::SwitchOff
+                if !backed_up.contains(&property) || !undoable.contains(&property) =>
+            {
+                skipped += 1;
+            }
+            PowerSaving::SwitchOff => {
+                cim.update(&row, &[("RegistryValue", Value::Strings(vec!["0".into()]))])?;
+            }
         }
     }
-    Ok(skipped_status(skipped, "NIC properties", warnings))
+    if skipped > 0 {
+        warnings.push(format!(
+            "{skipped} NIC power-saving properties are not in the backup and were not changed"
+        ));
+        status = ComponentStatus::Warn;
+    }
+    Ok(status)
 }
 
-fn skipped_status(skipped: usize, what: &str, warnings: &mut Vec<String>) -> ComponentStatus {
-    if skipped == 0 {
+/// Writes back the settings that Apply changes; the backup lists all others for reference.
+/// `try_all` goes on after a failure, as a rollback should.
+fn restore_nic(
+    cim: &Session,
+    desired: &[NicAdvancedRow],
+    try_all: bool,
+    warnings: &mut Vec<String>,
+) -> Result<ComponentStatus> {
+    let rows = cim.query(
+        "MSFT_NetAdapterAdvancedPropertySettingData",
+        &["__PATH", "Name", "RegistryKeyword", "RegistryValue"],
+        None,
+    )?;
+    let mut skipped = Vec::new();
+    let mut unusable = 0;
+    let mut failures = Vec::new();
+    for value in desired {
+        if !POWER_SAVING_KEYWORDS.contains(&value.registry_keyword.as_str()) {
+            continue;
+        }
+        if !value.has_registry_value() {
+            unusable += 1;
+            continue;
+        }
+        let Some(row) = rows.iter().find(|row| {
+            row.string("Name") == Some(value.adapter.as_str())
+                && row.string("RegistryKeyword") == Some(value.registry_keyword.as_str())
+        }) else {
+            // The adapter or property is gone (e.g. backed up docked, restored undocked).
+            skipped.push(format!("{} on {}", value.registry_keyword, value.adapter));
+            continue;
+        };
+        // Unchanged rows are skipped, because writing one can restart the adapter.
+        if row
+            .strings("RegistryValue")
+            .is_some_and(|values| join_registry_values(values) == value.registry_value)
+        {
+            continue;
+        }
+        let values = Value::Strings(split_registry_values(&value.registry_value));
+        match cim.update(row, &[("RegistryValue", values)]) {
+            Err(error) if try_all => failures.push(format!(
+                "{} on {}: {error}",
+                value.registry_keyword, value.adapter
+            )),
+            result => result?,
+        }
+    }
+    if !failures.is_empty() {
+        return Err(TuningError::BackupInvalid(failures.join("; ")));
+    }
+    let status = skipped_status(&skipped, "NIC properties", warnings);
+    if unusable == 0 {
+        return Ok(status);
+    }
+    warnings.push(format!(
+        "{unusable} NIC properties were not restored because the backup, made by an older version, holds no usable value for them"
+    ));
+    Ok(ComponentStatus::Warn)
+}
+
+fn skipped_status(skipped: &[String], what: &str, warnings: &mut Vec<String>) -> ComponentStatus {
+    if skipped.is_empty() {
         return ComponentStatus::Ok;
     }
     warnings.push(format!(
-        "{skipped} backed-up {what} are no longer present and were not restored"
+        "{what} that no longer exist were not restored: {}",
+        skipped.join(", ")
     ));
     ComponentStatus::Warn
 }
 
+/// Switches only what differs. Tuning never changes RSC, so an adapter that refuses is a
+/// warning and does not undo the rest.
 fn restore_rsc(
     cim: &Session,
     desired: &[RscRow],
     warnings: &mut Vec<String>,
 ) -> Result<ComponentStatus> {
-    let rows = cim.query("MSFT_NetAdapterRscSettingData", &["__PATH", "Name"], None)?;
-    let mut skipped = 0;
+    const CLASS: &str = "MSFT_NetAdapterRscSettingData";
+    let rows = cim.query(
+        CLASS,
+        &["__PATH", "Name", "IPv4Enabled", "IPv6Enabled"],
+        None,
+    )?;
+    let mut missing = Vec::new();
+    let mut status = ComponentStatus::Ok;
     for value in desired {
         let Some(row) = rows
             .iter()
             .find(|row| row.string("Name") == Some(value.name.as_str()))
         else {
-            skipped += 1;
+            missing.push(value.name.clone());
             continue;
         };
-        if value.ipv4_enabled || value.ipv6_enabled {
-            cim.invoke(
-                row,
-                "MSFT_NetAdapterRscSettingData",
-                "Enable",
-                &[
-                    ("IPv4", Value::Bool(value.ipv4_enabled)),
-                    ("IPv6", Value::Bool(value.ipv6_enabled)),
-                ],
-            )?;
-        }
-        if !value.ipv4_enabled || !value.ipv6_enabled {
-            cim.invoke(
-                row,
-                "MSFT_NetAdapterRscSettingData",
-                "Disable",
-                &[
-                    ("IPv4", Value::Bool(!value.ipv4_enabled)),
-                    ("IPv6", Value::Bool(!value.ipv6_enabled)),
-                ],
-            )?;
+        let changed = match (row.boolean("IPv4Enabled"), row.boolean("IPv6Enabled")) {
+            (Some(ipv4), Some(ipv6)) => ["Enable", "Disable"]
+                .into_iter()
+                .zip(value.changes_from(ipv4, ipv6))
+                .filter(|(_, (ipv4, ipv6))| *ipv4 || *ipv6)
+                .try_for_each(|(method, (ipv4, ipv6))| {
+                    let families = [("IPv4", Value::Bool(ipv4)), ("IPv6", Value::Bool(ipv6))];
+                    cim.invoke(row, CLASS, method, &families)
+                })
+                .map_err(|error| error.to_string()),
+            _ => Err("its current state is not readable".into()),
+        };
+        if let Err(reason) = changed {
+            warnings.push(format!("RSC on {} was not restored: {reason}", value.name));
+            status = ComponentStatus::Warn;
         }
     }
-    Ok(skipped_status(skipped, "RSC adapters", warnings))
+    if skipped_status(&missing, "RSC adapters", warnings) == ComponentStatus::Warn {
+        status = ComponentStatus::Warn;
+    }
+    Ok(status)
 }
 
 fn physical_up_adapters(cim: &Session) -> Result<HashSet<String>> {
     let rows = cim.query(
         "MSFT_NetAdapter",
-        &["Name", "HardwareInterface", "Status"],
-        Some("HardwareInterface = TRUE AND Status = 'Up'"),
+        &["Name", "HardwareInterface", "InterfaceOperationalStatus"],
+        // `Status` is the generic CIM text ("OK"); "Up" is what Get-NetAdapter prints.
+        Some("HardwareInterface = TRUE AND InterfaceOperationalStatus = 1"),
     )?;
     rows.into_iter()
         .map(|row| {
@@ -974,21 +1063,20 @@ fn nic_csv(
                 display_value: row.string("DisplayValue").unwrap_or_default().into(),
                 registry_value: row
                     .strings("RegistryValue")
-                    .and_then(|values| values.first())
-                    .cloned()
+                    .map(join_registry_values)
                     .unwrap_or_default(),
             }),
     )?;
     // Apply changes only backed-up properties, so a skipped row is never changed.
     if csv.skipped > 0 {
         warnings.push(format!(
-            "{} NIC properties without a registry value were not backed up and will not be changed",
+            "{} NIC properties without a registry value were not backed up",
             csv.skipped
         ));
     }
     if csv.truncated > 0 {
         warnings.push(format!(
-            "NIC backup is limited to {} properties; {} more were not backed up and will not be changed",
+            "NIC backup is limited to {} properties; {} more were not backed up",
             crate::backup::MAX_NIC_ROWS,
             csv.truncated
         ));
@@ -1001,81 +1089,40 @@ fn rsc_csv(
     adapters: &HashSet<String>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<u8>> {
-    const MAX_RSC_ROWS: usize = 64;
-    let rows = cim.query(
+    let found = cim.query(
         "MSFT_NetAdapterRscSettingData",
         &["Name", "IPv4Enabled", "IPv6Enabled"],
         None,
     )?;
-    let mut rows = rows
-        .into_iter()
-        .filter(|row| {
-            row.string("Name")
-                .is_some_and(|name| adapters.contains(name))
-        })
-        .collect::<Vec<_>>();
-    if rows.len() > MAX_RSC_ROWS {
+    let mut rows = Vec::new();
+    for row in &found {
+        let Some(name) = row.string("Name").filter(|name| adapters.contains(*name)) else {
+            continue;
+        };
+        let (Some(ipv4_enabled), Some(ipv6_enabled)) =
+            (row.boolean("IPv4Enabled"), row.boolean("IPv6Enabled"))
+        else {
+            warnings.push(format!(
+                "RSC on {name} was not backed up because its state is not readable"
+            ));
+            continue;
+        };
+        rows.push(RscRow {
+            name: name.into(),
+            ipv4_enabled,
+            ipv6_enabled,
+        });
+    }
+    let limit = crate::backup::MAX_RSC_ROWS;
+    if rows.len() > limit {
         // Tuning never changes RSC; adapters past the cap keep their state on Restore.
         warnings.push(format!(
-            "RSC backup is limited to {MAX_RSC_ROWS} adapters; {} more were not backed up",
-            rows.len() - MAX_RSC_ROWS
+            "RSC backup is limited to {limit} adapters; {} more were not backed up",
+            rows.len() - limit
         ));
-        rows.truncate(MAX_RSC_ROWS);
+        rows.truncate(limit);
     }
-    if rows.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut writer = csv::Writer::from_writer(Vec::new());
-    for row in rows {
-        writer
-            .serialize(RscRow {
-                name: row.string("Name").unwrap_or_default().into(),
-                ipv4_enabled: row.boolean("IPv4Enabled").unwrap_or(false),
-                ipv6_enabled: row.boolean("IPv6Enabled").unwrap_or(false),
-            })
-            .map_err(|error| TuningError::BackupInvalid(format!("encode RSC CSV: {error}")))?;
-    }
-    writer
-        .into_inner()
-        .map_err(|error| TuningError::BackupInvalid(format!("finish RSC CSV: {error}")))
-}
-
-fn qos_xml(policies: &[QosPolicySpec]) -> String {
-    let mut xml = String::from("<Objs><LST>");
-    for policy in policies {
-        xml.push_str("<Obj><MS>");
-        xml_field(&mut xml, "Name", policy.name());
-        if let Some((protocol, port, dscp)) = policy.port_parts() {
-            xml_field(&mut xml, "Type", "Port");
-            xml_field(&mut xml, "Protocol", protocol);
-            xml_field(&mut xml, "Port", &port.to_string());
-            xml_field(&mut xml, "Dscp", &dscp.to_string());
-        } else if let Some((app_path, dscp)) = policy.app_parts() {
-            xml_field(&mut xml, "Type", "App");
-            xml_field(&mut xml, "AppPath", app_path);
-            xml_field(&mut xml, "Dscp", &dscp.to_string());
-        }
-        xml.push_str("</MS></Obj>");
-    }
-    xml.push_str("</LST></Objs>");
-    xml
-}
-
-fn xml_field(output: &mut String, name: &str, value: &str) {
-    output.push_str("<S N=\"");
-    output.push_str(name);
-    output.push_str("\">");
-    for character in value.chars() {
-        match character {
-            '&' => output.push_str("&amp;"),
-            '<' => output.push_str("&lt;"),
-            '>' => output.push_str("&gt;"),
-            '"' => output.push_str("&quot;"),
-            '\'' => output.push_str("&apos;"),
-            value => output.push(value),
-        }
-    }
-    output.push_str("</S>");
+    crate::backup::write_rsc_csv(&rows)
 }
 
 fn registry_export(groups: RegistryGroups) -> Result<String> {
@@ -1087,7 +1134,7 @@ fn registry_export(groups: RegistryGroups) -> Result<String> {
             .collect::<Result<Vec<_>>>()?;
         values.push((*key, entries));
     }
-    Ok(crate::backup::render_registry_export(&values))
+    crate::backup::render_registry_export(&values)
 }
 
 fn restore_registry(values: RegistryBackup) -> Result<()> {
@@ -1312,6 +1359,18 @@ fn active_power_plan() -> Result<String> {
     ))
 }
 
+/// Many PCs lack the High performance scheme, and a backed-up scheme can be gone, so a
+/// failure here is a warning and does not undo the other components.
+fn activate_power_plan(value: &str, warnings: &mut Vec<String>) -> ComponentStatus {
+    match set_power_plan(value) {
+        Ok(()) => ComponentStatus::Ok,
+        Err(error) => {
+            warnings.push(format!("power plan {value} was not activated: {error}"));
+            ComponentStatus::Warn
+        }
+    }
+}
+
 fn set_power_plan(value: &str) -> Result<()> {
     let id = uuid::Uuid::parse_str(
         value.trim_matches(|c: char| c.is_whitespace() || c == '{' || c == '}'),
@@ -1333,9 +1392,7 @@ fn set_power_plan(value: &str) -> Result<()> {
 }
 
 pub(super) fn staging_parent() -> Result<PathBuf> {
-    let base = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    let base = program_data();
     validate_backup_parent(&base)?;
     let privileged = base.join("NetworkLantern-Privileged");
     initialize_protected_directory(&privileged)?;
@@ -1359,9 +1416,9 @@ pub(super) fn validate_backup_parent(path: &Path) -> Result<()> {
                     ancestor.display()
                 )));
             }
-            if super::grants_untrusted_write(&sddl) {
+            if super::grants_untrusted_takeover(&sddl) {
                 return Err(TuningError::BackupInvalid(format!(
-                    "backup ancestor grants write access to an untrusted broad principal: {}",
+                    "an account other than SYSTEM and Administrators may delete this parent folder of the backup, change its permissions or take ownership: {}",
                     ancestor.display()
                 )));
             }
@@ -1372,17 +1429,56 @@ pub(super) fn validate_backup_parent(path: &Path) -> Result<()> {
 }
 
 fn initialize_protected_directory(path: &Path) -> Result<()> {
-    match fs::create_dir(path) {
-        Ok(()) => protect(path),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => validate_protected(path),
-        Err(source) => Err(TuningError::io("create restore staging directory", source)),
+    if path.exists() {
+        return validate_protected(path);
     }
+    create_protected_directory(path)?;
+    validate_protected(path)
+}
+
+const PROTECTED_SDDL: &str = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
+
+fn protected_descriptor() -> Result<PSECURITY_DESCRIPTOR> {
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide(PROTECTED_SDDL).as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(win32("create protected DACL", unsafe {
+            windows_sys::Win32::Foundation::GetLastError()
+        }));
+    }
+    Ok(descriptor)
+}
+
+/// Creates a folder with its final access rules in one step. A crash can then not leave
+/// one behind with inherited rules, which every later run would refuse.
+pub(super) fn create_protected_directory(path: &Path) -> Result<()> {
+    let descriptor = protected_descriptor()?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let name = wide_os(path);
+    let created = unsafe {
+        windows_sys::Win32::Storage::FileSystem::CreateDirectoryW(name.as_ptr(), &attributes)
+    };
+    let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    unsafe { LocalFree(descriptor.cast()) };
+    if created == 0 {
+        return Err(win32("create protected directory", code));
+    }
+    Ok(())
 }
 
 pub(super) fn validate_staging_chain(path: &Path) -> Result<()> {
-    let base = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    let base = program_data();
     let privileged = base.join("NetworkLantern-Privileged");
     let root = privileged.join("RestoreStaging");
     if !path.starts_with(&root) {
@@ -1403,21 +1499,7 @@ pub(super) fn validate_staging_chain(path: &Path) -> Result<()> {
 }
 pub(super) fn protect(path: &Path) -> Result<()> {
     reject_reparse(path)?;
-    let sddl = wide("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)");
-    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            1,
-            &mut descriptor,
-            std::ptr::null_mut(),
-        )
-    } == 0
-    {
-        return Err(win32("create protected DACL", unsafe {
-            windows_sys::Win32::Foundation::GetLastError()
-        }));
-    }
+    let descriptor = protected_descriptor()?;
     let mut owner: PSID = std::ptr::null_mut();
     let mut group: PSID = std::ptr::null_mut();
     let mut owner_defaulted = 0;
@@ -1492,9 +1574,10 @@ pub(super) fn validate_protected(path: &Path) -> Result<()> {
     let ok = unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
     if ok == 0 || control & SE_DACL_PROTECTED == 0 {
         unsafe { LocalFree(descriptor.cast()) };
-        return Err(TuningError::BackupInvalid(
-            "path DACL is not protected".into(),
-        ));
+        return Err(TuningError::BackupInvalid(format!(
+            "{} inherits access rules; if an interrupted run left it behind, delete it and run again",
+            path.display()
+        )));
     }
     let sddl = descriptor_sddl(
         descriptor,
@@ -1502,14 +1585,11 @@ pub(super) fn validate_protected(path: &Path) -> Result<()> {
     );
     unsafe { LocalFree(descriptor.cast()) };
     let sddl = sddl?;
-    let exact = [
-        "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)",
-        "O:BAG:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)",
-    ];
-    if !exact.contains(&sddl.as_str()) {
-        return Err(TuningError::BackupInvalid(
-            "path owner, group, or DACL differs from Administrators and SYSTEM full control".into(),
-        ));
+    if !super::admin_only(&sddl, path.is_dir()) {
+        return Err(TuningError::BackupInvalid(format!(
+            "owner, group or access rules of {} differ from Administrators and SYSTEM full control",
+            path.display()
+        )));
     }
     Ok(())
 }
@@ -1583,7 +1663,7 @@ impl PublicationFs for WindowsPublicationFs {
 
     fn validate(&self, path: &Path) -> Result<FileIdentity> {
         let before = trusted_io::directory_identity(path)?;
-        validate_backup_bundle(path)?;
+        crate::backup::reject_foreign_files(path, &validate_backup_bundle(path)?)?;
         let after = trusted_io::directory_identity(path)?;
         if before != after {
             return Err(TuningError::BackupInvalid(format!(
@@ -1624,6 +1704,17 @@ impl PublicationFs for WindowsPublicationFs {
 
     fn remove_if_identity(&self, path: &Path, identity: FileIdentity) -> Result<()> {
         trusted_io::remove_owned_directory(path, identity)
+    }
+
+    fn entries(&self, parent: &Path) -> Result<Vec<PathBuf>> {
+        let list = |source| TuningError::io("list backup parent", source);
+        match fs::read_dir(parent) {
+            Ok(entries) => entries
+                .map(|entry| Ok(entry.map_err(list)?.path()))
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(list(error)),
+        }
     }
 
     fn sync_parent(&self, parent: &Path) -> Result<()> {

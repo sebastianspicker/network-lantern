@@ -197,6 +197,20 @@ impl TraceSettings {
         Ok(())
     }
 
+    /// A note when the planned cycles cannot finish within `run_timeout`, which
+    /// ends the trace early and leaves its hops without names.
+    pub fn run_timeout_warning(&self) -> Option<String> {
+        let needed = self.interval * (u32::from(self.cycles) + 1) + FINAL_REPLY_GRACE;
+        (needed > self.run_timeout).then(|| {
+            format!(
+                "{} cycles need about {} s, but run_timeout_ms stops each trace after {} s; raise run_timeout_ms or lower cycles",
+                self.cycles,
+                needed.as_secs(),
+                self.run_timeout.as_secs()
+            )
+        })
+    }
+
     pub fn validate_for_type(&self, probe_type: TraceType) -> Result<(), ProbeError> {
         self.validate()?;
         if !matches!(probe_type, TraceType::Udp4 | TraceType::Udp6) {
@@ -435,8 +449,7 @@ async fn execute_run_with_probe(
     let mut tasks: JoinSet<(u16, u8, Result<path_io::HopResult, ProbeError>)> = JoinSet::new();
     let mut completed_cycles = 0u16;
     let mut pending = vec![0u16; usize::from(configured.cycles)];
-    let mut destination_bound = None::<u8>;
-    let mut known_hops = vec![false; usize::from(configured.max_hops) + 1];
+    let mut path = PathEnd::new(target.ip(), configured.max_hops);
     let mut cycle_had_ok = vec![false; usize::from(configured.cycles)];
     let mut failed_cycle_streak = 0u8;
     let mut errors = Vec::new();
@@ -482,8 +495,7 @@ async fn execute_run_with_probe(
                             let cycle_finished = cycle < cadence.cycles && pending[usize::from(cycle)] == 0;
                             match result {
                                 Ok(hop) => {
-                                    known_hops[usize::from(probe_ttl)] |= hop.address.is_some();
-                                    if hop.reached_destination { destination_bound = Some(destination_bound.map_or(probe_ttl, |old| old.min(probe_ttl))); }
+                                    path.observe(probe_ttl, &hop);
                                     for sample in hop.samples { samples_by_hop[usize::from(probe_ttl)].record(sample); }
                                 }
                                 Err(error) => {
@@ -520,7 +532,7 @@ async fn execute_run_with_probe(
                 let token = probe_token.clone();
                 pending[usize::from(cycle)] += 1;
                 tasks.spawn_blocking(move || (cycle, sent_ttl, probe_fn(&probe, cycle, sent_ttl, &token)));
-                cadence.dispatched(tokio::time::Instant::now(), &known_hops, destination_bound);
+                cadence.dispatched(tokio::time::Instant::now(), &path.known, path.bound());
                 if cadence.cycles == configured.cycles {
                     final_grace_deadline = Some(final_reply_deadline(&cadence));
                 }
@@ -539,6 +551,7 @@ async fn execute_run_with_probe(
                 }
                 match result {
                     Ok(hop) => {
+                        path.observe(probe_ttl, &hop);
                         for sample in hop
                             .samples
                             .into_iter()
@@ -572,9 +585,11 @@ async fn execute_run_with_probe(
         .into_iter()
         .enumerate()
         .skip(usize::from(configured.first_ttl))
-        .take_while(|(ttl, _)| destination_bound.is_none_or(|bound| *ttl <= usize::from(bound)))
         .filter_map(|(ttl, values)| values.finish(ttl as u8))
         .collect();
+    if let Some(end) = path.settled() {
+        hops.retain(|hop| hop.ttl <= end);
+    }
     let mut enrichment_complete = false;
     let needs_asn = matches!(item.probe_type, TraceType::As4 | TraceType::As6);
     // Reverse-name failures are reported but only affect the status of AS traces.
@@ -619,7 +634,13 @@ async fn execute_run_with_probe(
             }
             true if needs_asn => errors
                 .push("ASN DNS enrichment: no DNS resolver was configured or discoverable".into()),
-            true => enrichment_complete = true,
+            // Names are optional, so their absence does not affect the status.
+            true => {
+                errors.push(
+                    "Reverse DNS enrichment: no DNS resolver was configured or discoverable".into(),
+                );
+                enrichment_error_count = 1;
+            }
         }
     }
     if status == TraceRunStatus::Completed
@@ -649,6 +670,69 @@ async fn execute_run_with_probe(
         enrichment_complete,
         errors,
     })
+}
+
+/// Where the path currently ends, re-evaluated from the latest answer at every
+/// TTL: one early answer over a shorter route must not hide later hops for good.
+struct PathEnd {
+    target: IpAddr,
+    known: Vec<bool>,
+    ends: Vec<bool>,
+    /// Probes in a row without an answer, per TTL.
+    silent: Vec<u8>,
+    answers: Vec<u32>,
+    /// Answers that ended the path, per TTL.
+    endings: Vec<u32>,
+}
+
+/// After this many unanswered probes in a row, an end of the path is probed past again.
+const MAX_SILENT_ENDS: u8 = 3;
+
+impl PathEnd {
+    fn new(target: IpAddr, max_hops: u8) -> Self {
+        let slots = usize::from(max_hops) + 1;
+        Self {
+            target,
+            known: vec![false; slots],
+            ends: vec![false; slots],
+            silent: vec![0; slots],
+            answers: vec![0; slots],
+            endings: vec![0; slots],
+        }
+    }
+
+    fn observe(&mut self, ttl: u8, hop: &path_io::HopResult) {
+        let ttl = usize::from(ttl);
+        if hop.address.is_none() && !hop.reached_destination {
+            self.silent[ttl] = self.silent[ttl].saturating_add(1);
+            if self.silent[ttl] >= MAX_SILENT_ENDS {
+                self.ends[ttl] = false;
+            }
+            return;
+        }
+        let ends = hop.address == Some(self.target) || hop.ends_path();
+        self.known[ttl] = true;
+        self.ends[ttl] = ends;
+        self.silent[ttl] = 0;
+        self.answers[ttl] += 1;
+        self.endings[ttl] += u32::from(ends);
+    }
+
+    fn bound(&self) -> Option<u8> {
+        self.ends.iter().position(|end| *end).map(|ttl| ttl as u8)
+    }
+
+    /// Where the path ended over the whole run: the first TTL whose answers mostly
+    /// ended it, unless a later TTL did so more than twice as often. A few answers
+    /// over another route therefore neither end the path nor cut off measured hops.
+    fn settled(&self) -> Option<u8> {
+        let most = self.endings.iter().copied().max().unwrap_or(0);
+        self.endings
+            .iter()
+            .zip(&self.answers)
+            .position(|(endings, answers)| endings * 2 > *answers && endings * 2 > most)
+            .map(|ttl| ttl as u8)
+    }
 }
 
 fn extend_errors(errors: &mut Vec<String>, incoming: impl IntoIterator<Item = String>) {
@@ -785,7 +869,7 @@ async fn enrich_hops(
                         None
                     }
                 };
-                let asn = if needs_asn {
+                let asn = if needs_asn && dns::may_have_asn(address) {
                     match dns::lookup_asn(address, &resolvers, timeout, &token).await {
                         Ok(value) => value,
                         Err(error) => {
@@ -1089,6 +1173,131 @@ mod tests {
         .unwrap();
         let ttls: Vec<_> = result.hops.iter().map(|hop| hop.ttl).collect();
         assert_eq!(ttls, [1, 2]);
+    }
+
+    #[test]
+    fn run_timeout_warning_names_the_setting() {
+        assert_eq!(TraceSettings::default().run_timeout_warning(), None);
+        let long = TraceSettings {
+            cycles: 600,
+            ..TraceSettings::default()
+        };
+        assert!(
+            long.run_timeout_warning()
+                .unwrap()
+                .contains("run_timeout_ms")
+        );
+    }
+
+    fn hop(ttl: u8, address: &str, status: path_io::SampleStatus) -> path_io::HopResult {
+        let address = Some(address.parse().unwrap());
+        path_io::HopResult {
+            ttl,
+            address,
+            reached_destination: status == path_io::SampleStatus::Reply,
+            samples: vec![Sample {
+                sequence: ttl.into(),
+                hop: address,
+                elapsed_ms: Some(1.0),
+                status,
+                next_hop_mtu: None,
+                mpls: Vec::new(),
+            }],
+        }
+    }
+
+    fn rejecting_destination_probe(
+        _: &CycleProbe,
+        _: u16,
+        ttl: u8,
+        _: &CancellationToken,
+    ) -> Result<path_io::HopResult, ProbeError> {
+        use path_io::SampleStatus::{TimeExceeded, Unreachable};
+        Ok(if ttl == 1 {
+            hop(ttl, "192.0.2.1", TimeExceeded)
+        } else {
+            hop(ttl, "127.0.0.1", Unreachable)
+        })
+    }
+
+    #[tokio::test]
+    async fn a_destination_that_rejects_probes_ends_the_path() {
+        let (item, mut settings) = isolated_trace();
+        settings.max_hops = 5;
+        let result = execute_run_with_probe(
+            &item,
+            &settings,
+            &CancellationToken::new(),
+            rejecting_destination_probe,
+        )
+        .await
+        .unwrap();
+        let ttls: Vec<_> = result.hops.iter().map(|hop| hop.ttl).collect();
+        assert_eq!(ttls, [1, 2]);
+    }
+
+    #[test]
+    fn single_answers_over_another_route_do_not_end_the_path() {
+        use path_io::SampleStatus::{Reply, TimeExceeded, Unreachable};
+        let target = "127.0.0.1";
+        let silent = |ttl| path_io::HopResult {
+            address: None,
+            ..hop(ttl, target, path_io::SampleStatus::Timeout)
+        };
+        // The target answers once at TTL 2, where the usual router stays silent.
+        let mut path = PathEnd::new(target.parse().unwrap(), 6);
+        path.observe(2, &hop(2, target, Reply));
+        assert_eq!(path.bound(), Some(2));
+        for _ in 0..10 {
+            path.observe(2, &silent(2));
+            path.observe(4, &hop(4, target, Reply));
+        }
+        assert_eq!((path.bound(), path.settled()), (Some(4), Some(4)));
+
+        // A router rejects one probe at the end of a run that the target never answered.
+        let mut path = PathEnd::new(target.parse().unwrap(), 6);
+        for _ in 0..10 {
+            for ttl in 1..=5 {
+                path.observe(ttl, &hop(ttl, "192.0.2.1", TimeExceeded));
+            }
+        }
+        path.observe(3, &hop(3, "192.0.2.1", Unreachable));
+        assert_eq!(path.settled(), None);
+        for _ in 0..12 {
+            path.observe(6, &hop(6, "192.0.2.6", Unreachable));
+        }
+        assert_eq!(path.settled(), Some(6));
+    }
+
+    fn early_answer_probe(
+        _: &CycleProbe,
+        cycle: u16,
+        ttl: u8,
+        _: &CancellationToken,
+    ) -> Result<path_io::HopResult, ProbeError> {
+        use path_io::SampleStatus::{Reply, TimeExceeded};
+        Ok(match (cycle, ttl) {
+            (0, 2) | (_, 3..) => hop(ttl, "127.0.0.1", Reply),
+            _ => hop(ttl, &format!("192.0.2.{ttl}"), TimeExceeded),
+        })
+    }
+
+    #[tokio::test]
+    async fn one_early_answer_does_not_shorten_the_trace() {
+        let (item, mut settings) = isolated_trace();
+        settings.max_hops = 6;
+        settings.cycles = 10;
+        let result = execute_run_with_probe(
+            &item,
+            &settings,
+            &CancellationToken::new(),
+            early_answer_probe,
+        )
+        .await
+        .unwrap();
+        let last = result.hops.last().unwrap();
+        assert_eq!((last.ttl, last.address), (3, Some(result.target)));
+        assert!(last.statistics.sent >= 8, "{}", last.statistics.sent);
     }
 
     fn failing_probe(

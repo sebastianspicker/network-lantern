@@ -12,6 +12,9 @@ Verify and preview before you consider changing any state.
 | `Apply` | Backs up current state, verifies the backup, then applies the selected profile | Yes, except `-DryRun` |
 | `Restore` | Validates and restores a prior backup | Yes, except `-DryRun` |
 
+Restore needs elevation even with `-DryRun` when the backup is in the protected
+default folder, which only Administrators and SYSTEM can read.
+
 The CLI exits 0 when its structured result reports success and 1 otherwise. Add
 `-PassThru` to return the structured result to the pipeline.
 
@@ -38,9 +41,9 @@ pwsh -NoProfile -File .\apps\windows-tuning\Invoke-NetworkPathTuning.ps1 `
 
 `-DryRun` validates the values needed to build a plan and prints the planned
 operations. It does not require elevation and does not write a backup, registry
-value, QoS policy, NIC property, or power plan. Live execution can apply extra
-validation to application paths and hardware-specific settings, so a successful
-preview does not prove that Apply will succeed.
+value, QoS policy, NIC property, or power plan. The format of application paths is
+checked here too. Live execution can apply extra validation to hardware-specific
+settings, so a successful preview does not prove that Apply will succeed.
 
 A `Measured` preview tries to enumerate active physical adapters. If enumeration
 is unavailable, the command can return `Success = True` while reporting
@@ -144,7 +147,10 @@ Restore writes back only the values Apply changes: the `Do not use NLA` value
 under the Windows TCP/IP QoS key (deleted again when it was absent at backup
 time), managed QoS policies, NIC advanced properties by their backed-up registry
 values, RSC state, and the power plan. The SystemProfile and AFD registry
-exports are kept for reference but are never imported. A backup written before
+exports are kept for reference but are never imported. The `BackgroundOnly`,
+`SchedulingCategory` and `SFIOPriority` entries in the SystemProfile export are
+placeholders: they do not match the Windows value names and can show as absent
+although the values exist. A backup written before
 the QoS-key value was recorded (manifest schema below 4) skips that value with a
 warning.
 
@@ -167,7 +173,43 @@ Windows VM for this revision. The private test suite covers dry runs, backup ref
 manifest and digest validation, path trust, staging replacement, and scoped
 restore behavior.
 
+## Rust CLI and desktop
+
+The Rust implementation uses the same profiles and backup format, but differs in
+these points:
+
+- **Restore a backup with the tool that made it.** Files written by the PowerShell tool
+  inherit their permissions from the folder, and the Rust tool refuses inherited
+  permissions.
+- **A failed Apply is undone.** When a step fails, everything changed so far is
+  rolled back, where the PowerShell tool continues with `Warn`. A power plan that
+  cannot be activated is the exception: it is reported as `Warn`.
+- **Apply replaces only policies for the same port or application.** Policies for other
+  ports stay until Restore. Application policies are numbered, so a new list can also
+  replace those of an earlier one.
+- **Apply refuses a backup that lacks what it changes.** Backups from older versions
+  can lack the QoS policies or the power plan. Run Restore first, so that the original
+  settings are not lost, and then Backup.
+- **A component that ends with `Warn` makes the result unsuccessful**, as in the
+  PowerShell Restore. The CLI then exits with 1.
+- **Restore stops before the first change** when the QoS policies cannot be read.
+- **A Restore preview does not open the backup.** Only a live Restore validates it.
+- **Verify compares** the port, protocol and DSCP value of each requested port
+  policy, and the path and DSCP value of each requested application.
+- **A backup folder may hold only the backup.** Another file in it stops an explicit
+  Backup, because replacing the folder would delete the file.
+- **NIC changes can restart the adapter** and so interrupt remote sessions.
+
+A failed Restore keeps the state from just before it in
+`NetworkLantern-quarantine-<id>` next to the backup folder. A failed Apply that could
+not be undone completely keeps it in `NetworkLantern-apply-rollback-<id>`. To go back to
+such a state, run Restore with `backupFolder` set to that folder.
+
 ## Troubleshooting
+
+- `NicAdvanced` or `Rsc` reports `Warn` after Restore: some settings were not restored,
+  often because an adapter from the backup is missing, for example on an undocked
+  laptop. The warnings name them. Restore still tries all others.
 
 - Run `Verify` on Windows with the NetQosPolicy cmdlets available.
 - Use `-DryRun` to check input and plan construction without elevation.

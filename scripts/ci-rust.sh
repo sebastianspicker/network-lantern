@@ -8,4 +8,4 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --release --locked -p network-lantern
 cargo build --locked -p network-lantern-desktop -p lantern-helper
-git diff --check
+git diff --check HEAD

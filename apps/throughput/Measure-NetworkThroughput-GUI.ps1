@@ -77,7 +77,7 @@ $btnCancel.Add_Click({
 
 $btnRefreshProfiles.Add_Click({ Update-ProfilesList -Form $form })
 $btnLoadProfile.Add_Click({ Set-RunFormFromSelectedProfile -Form $form })
-$btnSaveProfile.Add_Click({ Save-ProfileFromForm -Form $form })
+$btnSaveProfile.Add_Click({ Save-ProfileFromForm -Form $form -ErrorProvider $errorProvider })
 $btnDeleteProfile.Add_Click({ Remove-SelectedProfile -Form $form })
 
 $listProfiles.Add_SelectedIndexChanged({

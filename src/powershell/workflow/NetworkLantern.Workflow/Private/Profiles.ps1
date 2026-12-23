@@ -20,7 +20,7 @@ function Read-NetworkLanternWorkflowProfileText {
     throw 'ProfilePath exceeds maximum size (1 MB).'
   }
 
-  return [System.Text.UTF8Encoding]::new($false, $true).GetString($buffer, 0, $bytesRead)
+  return [System.Text.UTF8Encoding]::new($false, $true).GetString($buffer, 0, $bytesRead).TrimStart([char]0xFEFF)
 }
 
 function Import-NetworkLanternWorkflowProfile {
@@ -89,7 +89,9 @@ function Write-NetworkLanternWorkflowProfileWarnings {
   }
 
   foreach ($sectionName in @($ProfileMap.Keys)) {
-    if (-not $knownKeysBySection.ContainsKey($sectionName)) {
+    # Profile lookups are case-sensitive, so wrong casing must warn as unknown.
+    $isKnownSection = @($knownKeysBySection.Keys | Where-Object { [string]::Equals($_, $sectionName, [System.StringComparison]::Ordinal) }).Count -eq 1
+    if (-not $isKnownSection) {
       Write-Warning -Message "Unknown workflow profile section '$sectionName' will be ignored."
       continue
     }
@@ -101,7 +103,7 @@ function Write-NetworkLanternWorkflowProfileWarnings {
     }
 
     foreach ($key in @($section.Keys)) {
-      if ($key -notin @($knownKeysBySection[$sectionName])) {
+      if ($key -cnotin @($knownKeysBySection[$sectionName])) {
         Write-Warning -Message "Unknown workflow profile key '$sectionName.$key' will be ignored."
       }
     }
@@ -190,7 +192,7 @@ function ConvertTo-NetworkLanternWorkflowUInt16Array {
     @($Value)
   }
   $result = foreach ($item in $items) {
-    [uint16](ConvertTo-NetworkLanternWorkflowInteger -Value $item -Name $Name -Minimum 0 -Maximum 65535)
+    [uint16](ConvertTo-NetworkLanternWorkflowInteger -Value $item -Name $Name -Minimum 1 -Maximum 65535)
   }
   return [uint16[]]@($result)
 }

@@ -62,7 +62,8 @@ export async function readReport(offset: number, path = control('report-path').v
   const navigation = state.libraryRevision;
   const inputPath = control('report-path').value;
   reports.selected = '';
-  $('report-detail').hidden = true;
+  // Paging keeps the detail visible, so the pager button keeps keyboard focus.
+  if (history === 'reset') $('report-detail').hidden = true;
   clearComparison();
   reports.exportGeneration++;
   const task = beginTask('reports-status', () => (
@@ -85,6 +86,8 @@ export async function readReport(offset: number, path = control('report-path').v
     $('rows-page').textContent = rowsPageLabel(offset, data.next_offset, data.total);
     task.message('Report loaded.');
   });
+  // A failed page load leaves the previous page on screen; keep its actions working.
+  if (history !== 'reset' && task.current()) reports.selected = path;
 }
 
 async function compareReport() {
@@ -120,8 +123,8 @@ async function exportReport() {
   control('export').disabled = true;
   try {
     await task.run(async () => {
-      await command('report_export', { path, destination });
-      task.message('Report exported.');
+      const written = await command<string | null>('report_export', { path, destination });
+      task.message(written ? `Report exported to ${written}.` : 'Report exported.');
     });
   } finally {
     reports.exportBusy = false;

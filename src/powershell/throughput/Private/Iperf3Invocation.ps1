@@ -93,9 +93,12 @@ function Invoke-Iperf3 {
     throw "Invalid Server: '$Server'. Must be a valid hostname or IP address."
   }
   $iperfArgs = @('-c', $Server, '-p', $Port, '-t', $Duration, '-O', $Omit, '-J', '--connect-timeout', $ConnectTimeoutMs)
+  # Without -4/-6 iperf3 takes whichever family the resolver lists first.
   if ($Stack -eq 'IPv6') { $iperfArgs += '-6' }
+  else { $iperfArgs += '-4' }
   if ($Tos -gt 0) { $iperfArgs += @('-S', $Tos) }
-  $udpBwStr = $UdpBw
+  # iperf3 stops reading a rate at the first space, so "10 M" would mean 10 bit/s.
+  $udpBwStr = $UdpBw -replace '\s', ''
   if ($udpBwStr -notmatch '[kKmMgG]$') { $udpBwStr = "${udpBwStr}M" }
   if ($Proto -eq 'TCP') {
     if ($Dir -eq 'RX') { $iperfArgs += '-R' }
@@ -135,7 +138,7 @@ function Invoke-Iperf3 {
     # between the 1 MiB floor and the 10 MiB reader ceiling. --bidir doubles the streams.
     $outputStreams = if ($Proto -eq 'TCP') { $Streams } else { 1 }
     if ($Dir -eq 'BD') { $outputStreams *= 2 }
-    $stdOutMaxBytes = [Math]::Min(10MB, [Math]::Max($script:Iperf3StdOutMaxBytes, $outputStreams * ($Duration + $Omit) * 1KB + 256KB))
+    $stdOutMaxBytes = [Math]::Min($script:Iperf3StdOutCeilingBytes, [Math]::Max($script:Iperf3StdOutMaxBytes, $outputStreams * ($Duration + $Omit) * 1KB + 256KB))
     $nativeProcess = Invoke-Iperf3NativeProcess -FilePath $Iperf3Path -Arguments $nativeArguments -TimeoutMs $timeoutMs -StdOutMaxBytes $stdOutMaxBytes
     if ($nativeProcess.Cancelled) {
       throw (New-Iperf3CancellationException -NativeProcess $nativeProcess -RunId $nativeProcess.CancellationRunId)
@@ -279,8 +282,13 @@ function Get-Iperf3Metric {
     $txMbps = Get-BitsPerSecondMbps -Obj $sentBps
     $rxMbps = if ($sumUdpReverse) { Get-BitsPerSecondMbps -Obj $sumUdpReverse } else { Get-BitsPerSecondMbps -Obj $recvBps }
   }
-  if ($sumSent -and ($sumSent.PSObject.Properties.Name -contains 'lost_percent')) { $loss = [double]$sumSent.lost_percent }
-  elseif ($sumUdp -and ($sumUdp.PSObject.Properties.Name -contains 'lost_percent')) { $loss = [double]$sumUdp.lost_percent }
-  if ($sumUdp -and ($sumUdp.PSObject.Properties.Name -contains 'jitter_ms')) { $jit = [double]$sumUdp.jitter_ms }
+  # Loss and jitter are measured by the receiver: end.sum_received when present, else end.sum (older iperf3).
+  # Never end.sum_sent, where newer iperf3 reports zeros for them.
+  foreach ($source in @($sumRecv, $sumUdp)) {
+    if (-not $source) { continue }
+    $sourceNames = @($source.PSObject.Properties | ForEach-Object { $_.Name })
+    if ($null -eq $loss -and $sourceNames -contains 'lost_percent') { $loss = [double]$source.lost_percent }
+    if ($null -eq $jit -and $sourceNames -contains 'jitter_ms') { $jit = [double]$source.jitter_ms }
+  }
   return [pscustomobject]@{ TxMbps = $txMbps; RxMbps = $rxMbps; Retr = $null; LossPct = $loss; JitterMs = $jit }
 }

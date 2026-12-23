@@ -93,7 +93,9 @@ struct Measurement {
     /// Final JSON override layer; repeated matrix entries are preserved.
     #[arg(long, default_value = "{}")]
     settings: String,
-    /// Throughput server or path host; resolved only during execution.
+    /// Throughput server or path host; resolved only during execution. The triage and
+    /// baseline workflows use it for throughput only. A host name is probed over IPv4
+    /// unless the settings select protocols or trace types.
     #[arg(long)]
     target: Option<String>,
     #[arg(long)]
@@ -169,9 +171,21 @@ enum HelperCommand {
     Remove,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let arguments = std::env::args().collect::<Vec<_>>();
+fn main() -> ExitCode {
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("Could not start: {error}");
+            return ExitCode::from(exit::FAILURE);
+        }
+    };
+    let code = runtime.block_on(run());
+    // Do not wait for a name lookup that a cancellation left behind.
+    runtime.shutdown_background();
+    code
+}
+async fn run() -> ExitCode {
+    let arguments = std::env::args_os().collect::<Vec<_>>();
     let cli = match Cli::try_parse_from(&arguments) {
         Ok(cli) => cli,
         Err(error) => {
@@ -179,16 +193,22 @@ async fn main() -> ExitCode {
                 error.kind(),
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
             ) {
-                let _ = error.print();
-                return ExitCode::SUCCESS;
+                let failed = error
+                    .print()
+                    .is_err_and(|error| error.kind() != std::io::ErrorKind::BrokenPipe);
+                return ExitCode::from(if failed { exit::FAILURE } else { exit::SUCCESS });
             }
             // Parsing failed, so only the raw arguments can identify the throughput command.
             let throughput = arguments
                 .iter()
                 .skip(1)
-                .find(|a| !a.starts_with('-'))
+                .find(|a| !a.to_string_lossy().starts_with('-'))
                 .is_some_and(|a| a == "throughput");
-            emit(&json!({"error":Error::validation(error.to_string())}), true);
+            if arguments.iter().any(|a| a == "--json") {
+                emit(&json!({"error":Error::validation(error.to_string())}), true);
+            } else {
+                let _ = error.print();
+            }
             return ExitCode::from(exit::for_error(throughput, ErrorCategory::Validation));
         }
     };
@@ -205,19 +225,62 @@ async fn main() -> ExitCode {
             )
         }
     };
-    emit(&value, compact);
-    ExitCode::from(code)
-}
-fn emit(value: &Value, compact: bool) {
-    use std::io::Write;
-    let mut output = std::io::stdout().lock();
-    let result = if compact {
-        serde_json::to_writer(&mut output, value)
+    let complete = emit(&value, compact);
+    ExitCode::from(if code == exit::SUCCESS && !complete {
+        exit::FAILURE
     } else {
-        serde_json::to_writer_pretty(&mut output, value)
-    };
-    if result.is_ok() {
-        let _ = writeln!(output);
+        code
+    })
+}
+/// Prints the result and says whether that worked. A reader that stops early, such as
+/// `head`, is no error.
+fn emit(value: &Value, compact: bool) -> bool {
+    match write_json(&mut std::io::stdout().lock(), value, compact) {
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+            log::error!("the output is incomplete: {error}");
+            false
+        }
+        _ => true,
+    }
+}
+fn write_json(
+    output: &mut impl std::io::Write,
+    value: &Value,
+    compact: bool,
+) -> std::io::Result<()> {
+    if compact {
+        serde_json::to_writer(&mut *output, value)?;
+    } else {
+        serde_json::to_writer_pretty(&mut *output, value)?;
+    }
+    writeln!(output)?;
+    output.flush()
+}
+/// Reports on stderr where a run is saved and, in a terminal, how far it is.
+struct ProgressReport<'a> {
+    manager: &'a lantern_runtime::manager::RunManager,
+    out: &'a std::path::Path,
+    terminal: bool,
+    announced: bool,
+    completed: u64,
+}
+impl ProgressReport<'_> {
+    fn update(&mut self) {
+        let Some(progress) = self.manager.snapshot() else {
+            return;
+        };
+        let folder = self.out.join(&progress.run_id);
+        if !self.announced && folder.is_dir() {
+            self.announced = true;
+            eprintln!("Results: {}", folder.display());
+        }
+        if self.terminal && progress.completed > self.completed {
+            self.completed = progress.completed;
+            eprintln!(
+                "{}/{} measurements finished",
+                progress.completed, progress.total
+            );
+        }
     }
 }
 async fn dispatch(command: Command) -> Result<(Value, u8)> {
@@ -264,7 +327,7 @@ async fn dispatch(command: Command) -> Result<(Value, u8)> {
                     file,
                 } => {
                     let parameters = if let Some(file) = file {
-                        read_json(&file, PROFILE_LIMIT)?
+                        read_input(&file)?
                     } else {
                         parse_settings(parameters.as_deref().unwrap_or("{}"))?
                     };
@@ -303,6 +366,37 @@ async fn dispatch(command: Command) -> Result<(Value, u8)> {
     };
     Ok((value, exit::SUCCESS))
 }
+/// Reads a file named on the command line. A wrong name is invalid input.
+fn read_input(path: &std::path::Path) -> Result<Value> {
+    read_json(path, PROFILE_LIMIT).map_err(|error| {
+        if path.exists() {
+            error
+        } else {
+            Error::validation(error.message)
+        }
+    })
+}
+/// Refuses flags that the command would ignore. Settings from files only cause a warning,
+/// because one file can serve several commands.
+fn reject_unused_flags(kind: &str, plan: &Value, given: &[&str]) -> Result<()> {
+    let command = plan["workflow"].as_str().unwrap_or(kind);
+    let unused = given
+        .iter()
+        .filter(|flag| match command {
+            "path" | "path_basic" | "path_trace" => **flag != "target",
+            "tuning" | "windows_tuning" => true,
+            _ => false,
+        })
+        .map(|flag| format!("--{}", flag.trim_end_matches("_secs").replace('_', "-")))
+        .collect::<Vec<_>>();
+    if unused.is_empty() {
+        return Ok(());
+    }
+    Err(Error::validation(format!(
+        "no effect on this command: {}",
+        unused.join(", ")
+    )))
+}
 fn parse_settings(text: &str) -> Result<Value> {
     if text.len() > PROFILE_LIMIT {
         return Err(Error::validation("Settings exceed 1 MiB"));
@@ -328,10 +422,11 @@ async fn measurement(
         );
     }
     if let Some(path) = options.config {
-        layers.push(read_json(&path, PROFILE_LIMIT)?);
+        layers.push(read_input(&path)?);
     }
     let mut explicit = parse_settings(&options.settings)?;
     let map = explicit.as_object_mut().unwrap();
+    let mut given = Vec::new();
     for (key, value) in [
         ("target", options.target.map(Value::from)),
         ("port", options.port.map(Value::from)),
@@ -343,10 +438,12 @@ async fn measurement(
     ] {
         if let Some(value) = value {
             map.insert(key.into(), value);
+            given.push(key);
         }
     }
     if options.single_test {
         map.insert("single_test".into(), json!(true));
+        given.push("single_test");
     }
     layers.push(explicit);
     let mut request =
@@ -360,12 +457,14 @@ async fn measurement(
     );
     let (request, local_warnings) = lantern_runtime::prepare_local_request(&request)?;
     let mut plan = lantern_runtime::plan_request(&request)?;
+    reject_unused_flags(kind, &plan, &given)?;
     if options.dry_run {
         lantern_runtime::add_plan_warnings(&mut plan, local_warnings);
         return Ok((plan, exit::SUCCESS));
     }
-    for warning in &local_warnings {
-        log::warn!("{warning}");
+    lantern_runtime::add_plan_warnings(&mut plan, local_warnings);
+    for warning in plan["warnings"].as_array().into_iter().flatten() {
+        log::warn!("{}", warning.as_str().unwrap_or_default());
     }
     let manager = lantern_runtime::manager::RunManager::default();
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -377,23 +476,57 @@ async fn measurement(
         use tokio::signal::unix::{SignalKind, signal};
         let mut interrupt = signal(SignalKind::interrupt()).expect("SIGINT handler");
         let mut terminate = signal(SignalKind::terminate()).expect("SIGTERM handler");
-        tokio::select! {_=interrupt.recv()=>(),_=terminate.recv()=>signal_code.store(exit::TERMINATED,std::sync::atomic::Ordering::SeqCst)};
+        // A handler would undo `nohup`, which has the process ignore hang-ups.
+        let mut hangup = (!lantern_platform::hangup_ignored())
+            .then(|| signal(SignalKind::hangup()).expect("SIGHUP handler"));
+        let hung_up = async {
+            match &mut hangup {
+                Some(hangup) => hangup.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        let code = tokio::select! {
+            _ = interrupt.recv() => exit::CANCELLED,
+            _ = terminate.recv() => exit::TERMINATED,
+            _ = hung_up => exit::HANGUP,
+        };
+        signal_code.store(code, std::sync::atomic::Ordering::SeqCst);
         signal_cancel.cancel();
+        // The first signal saves what there is; a second one stops at once.
+        tokio::select! { _ = interrupt.recv() => (), _ = terminate.recv() => () }
+        std::process::exit(code.into());
     });
     #[cfg(not(unix))]
     let signal = tokio::spawn(async move {
-        let _ = signal_code;
         let _ = tokio::signal::ctrl_c().await;
         signal_cancel.cancel();
+        let _ = tokio::signal::ctrl_c().await;
+        std::process::exit(signal_code.load(std::sync::atomic::Ordering::SeqCst).into());
     });
-    let result = lantern_runtime::execute_request_with_exit_code(
+    let mut progress = ProgressReport {
+        manager: &manager,
+        out: &options.out,
+        terminal: std::io::IsTerminal::is_terminal(&std::io::stderr()),
+        announced: false,
+        completed: 0,
+    };
+    let execution = lantern_runtime::execute_request_with_exit_code(
         &request,
         &options.out,
         &manager,
         &cancel,
         &code,
-    )
-    .await;
+    );
+    tokio::pin!(execution);
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+    let result = loop {
+        tokio::select! {
+            result = &mut execution => break result,
+            _ = tick.tick() => progress.update(),
+        }
+    };
+    // A run can end before the first tick finds its folder.
+    progress.update();
     signal.abort();
     result
 }
@@ -401,6 +534,59 @@ async fn measurement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flags_that_a_command_ignores_are_refused() {
+        let check = |kind: &str, plan: Value, given: &[&str]| {
+            reject_unused_flags(kind, &plan, given).map_err(|error| error.message)
+        };
+        assert!(check("path_basic", json!({}), &["target"]).is_ok());
+        assert_eq!(
+            check(
+                "path_basic",
+                json!({}),
+                &["target", "port", "duration_secs"]
+            )
+            .unwrap_err(),
+            "no effect on this command: --port, --duration"
+        );
+        assert!(check("tuning", json!({}), &["target"]).is_err());
+        assert!(check("throughput", json!({}), &["max_total_tests"]).is_ok());
+        let workflow = |name: &str| json!({"workflow":name});
+        assert!(check("workflow", workflow("path"), &["single_test"]).is_err());
+        assert!(check("workflow", workflow("triage"), &["single_test"]).is_ok());
+        assert!(check("workflow", workflow("windows_tuning"), &["target"]).is_err());
+    }
+
+    #[test]
+    fn a_missing_input_file_is_invalid_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("missing.json");
+        let error = read_input(&path).unwrap_err();
+        assert_eq!(error.category, ErrorCategory::Validation);
+        assert!(error.message.contains("missing.json"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_failed_write_is_reported() {
+        struct Full;
+        impl std::io::Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::StorageFull.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(write_json(&mut Full, &json!({}), true).is_err());
+        let mut output = Vec::new();
+        write_json(&mut output, &json!({"a":1}), true).unwrap();
+        assert_eq!(output, b"{\"a\":1}\n");
+    }
 
     #[test]
     fn runs_show_defaults_to_full_read_and_accepts_page_options() {

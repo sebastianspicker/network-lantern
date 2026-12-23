@@ -234,11 +234,11 @@ $lblMaxTestsHelp = New-GuiLabel '0 means unlimited. Preview remains available wh
 $guardrailTable.Controls.Add($lblMaxTotalTests, 0, 0); $guardrailTable.Controls.Add($numMaxTotalTests, 1, 0); $guardrailTable.Controls.Add($lblMaxTestsHelp, 2, 0); $guardrailTable.SetColumnSpan($lblMaxTestsHelp, 2)
 $lblThresholds = New-GuiLabel 'Pass/fail limits'
 $thresholdFlow = [Windows.Forms.FlowLayoutPanel]::new(); $thresholdFlow.AutoSize = $true; $thresholdFlow.Dock = 'Fill'; $thresholdFlow.WrapContents = $true
-$numThresholdMinTput = [Windows.Forms.NumericUpDown]::new(); $numThresholdMinTput.Name = 'numThresholdMinTput'; $numThresholdMinTput.Minimum = 0; $numThresholdMinTput.Maximum = 100000
+$numThresholdMinTput = [Windows.Forms.NumericUpDown]::new(); $numThresholdMinTput.Name = 'numThresholdMinTput'; $numThresholdMinTput.Minimum = 0; $numThresholdMinTput.Maximum = 1000000000
 $numThresholdMinTput.DecimalPlaces = 1; $numThresholdMinTput.Width = 90; $numThresholdMinTput.AccessibleName = 'Minimum throughput in megabits per second'
 $numThresholdMaxLoss = [Windows.Forms.NumericUpDown]::new(); $numThresholdMaxLoss.Name = 'numThresholdMaxLoss'; $numThresholdMaxLoss.Minimum = -1; $numThresholdMaxLoss.Maximum = 100
 $numThresholdMaxLoss.Value = -1; $numThresholdMaxLoss.DecimalPlaces = 1; $numThresholdMaxLoss.Width = 76; $numThresholdMaxLoss.AccessibleName = 'Maximum packet loss percentage'
-$numThresholdMaxJitter = [Windows.Forms.NumericUpDown]::new(); $numThresholdMaxJitter.Name = 'numThresholdMaxJitter'; $numThresholdMaxJitter.Minimum = -1; $numThresholdMaxJitter.Maximum = 10000
+$numThresholdMaxJitter = [Windows.Forms.NumericUpDown]::new(); $numThresholdMaxJitter.Name = 'numThresholdMaxJitter'; $numThresholdMaxJitter.Minimum = -1; $numThresholdMaxJitter.Maximum = 1000000000
 $numThresholdMaxJitter.Value = -1; $numThresholdMaxJitter.DecimalPlaces = 1; $numThresholdMaxJitter.Width = 86; $numThresholdMaxJitter.AccessibleName = 'Maximum jitter in milliseconds'
 $toolTip.SetToolTip($numThresholdMinTput, 'Minimum throughput. Zero disables this limit.'); $toolTip.SetToolTip($numThresholdMaxLoss, 'Maximum UDP loss. Minus one disables this limit.')
 $toolTip.SetToolTip($numThresholdMaxJitter, 'Maximum jitter. Minus one disables this limit.')
@@ -293,7 +293,7 @@ $profileActionsGroup = New-GuiGroup 'Selected profile'; $profileActionsGroup.Aut
 $profileActionsTable = [Windows.Forms.TableLayoutPanel]::new(); $profileActionsTable.Dock = 'Fill'; $profileActionsTable.AutoSize = $true; $profileActionsTable.ColumnCount = 1
 $null = $profileActionsTable.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent', 100))
 $lblProfileName = New-GuiLabel 'Profile name'; $txtProfileName = [Windows.Forms.TextBox]::new(); $txtProfileName.Name = 'txtProfileName'; Set-GuiInputStyle $txtProfileName 'Profile name'
-$profileHelp = New-GuiLabel 'Loading applies saved values to the Run tab and refreshes its plan preview.' -Muted
+$profileHelp = New-GuiLabel "Loading applies saved values to the Run tab and refreshes its plan preview.`nNot saved: Overwrite existing outputs, Strict configuration, the default output folder.`nSaving over a profile also removes its connect timeout, MTU sizes and summary setting,`nwhich this window does not use." -Muted
 $profileButtons = [Windows.Forms.FlowLayoutPanel]::new(); $profileButtons.AutoSize = $true; $profileButtons.Dock = 'Fill'; $profileButtons.WrapContents = $true
 $btnSaveProfile = [Windows.Forms.Button]::new(); $btnSaveProfile.Name = 'btnSaveProfile'; $btnSaveProfile.Text = 'Save current settings'; Set-GuiButtonStyle $btnSaveProfile Primary
 $btnLoadProfile = [Windows.Forms.Button]::new(); $btnLoadProfile.Name = 'btnLoadProfile'; $btnLoadProfile.Text = 'Load selected'; Set-GuiButtonStyle $btnLoadProfile

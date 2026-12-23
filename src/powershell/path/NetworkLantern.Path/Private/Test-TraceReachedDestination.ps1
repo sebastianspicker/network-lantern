@@ -47,5 +47,15 @@ function Test-TraceReachedDestination {
   if ($lastToken -ieq $target -or $lastToken -ieq $Destination) {
     return [pscustomobject]@{ Ok = $true; Reason = '' }
   }
+  # IPv6 addresses have several spellings, so also compare the parsed values.
+  $lastAddress = $null
+  if ([System.Net.IPAddress]::TryParse($lastToken, [ref]$lastAddress)) {
+    foreach ($candidate in @($target, $Destination)) {
+      $address = $null
+      if ([System.Net.IPAddress]::TryParse($candidate, [ref]$address) -and $address.Equals($lastAddress)) {
+        return [pscustomobject]@{ Ok = $true; Reason = '' }
+      }
+    }
+  }
   return [pscustomobject]@{ Ok = $false; Reason = "destination $target not reached (last hop: $lastHop)" }
 }

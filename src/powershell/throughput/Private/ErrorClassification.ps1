@@ -64,5 +64,7 @@ function Get-Iperf3ClassifiedErrorRecord {
   $existingId = ([string]$ErrorRecord.FullyQualifiedErrorId -split ',')[0]
   if ($existingId -like 'NetworkLantern.Throughput.*') { return $ErrorRecord }
   $exception = [System.Exception]::new($ErrorRecord.Exception.Message, $ErrorRecord.Exception)
+  # The GUI reads the cancellation cleanup record from Data, so the wrapper must keep it.
+  foreach ($key in @($ErrorRecord.Exception.Data.Keys)) { $exception.Data[$key] = $ErrorRecord.Exception.Data[$key] }
   return (Get-Iperf3ErrorRecord -Exception $exception -ErrorId $DefaultErrorId -TargetObject $ErrorRecord.TargetObject)
 }

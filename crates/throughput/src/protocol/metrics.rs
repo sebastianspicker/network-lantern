@@ -95,23 +95,21 @@ pub(super) fn build_result(
             Some(sum_rate(false)?),
         ),
     };
-    let (loss_pct, jitter_ms) = udp_metrics(&spec, &outcomes, streams)?;
+    let UdpMetrics {
+        loss_pct,
+        loss_scope,
+        jitter_ms,
+    } = udp_metrics(&spec, &outcomes, streams)?;
     let mut unavailable_metrics = Vec::new();
-    if spec.protocol == Protocol::Udp && spec.direction == Direction::Tx && spec.omit_secs > 0 {
+    if spec.omit_secs > 0 && loss_scope == Some("whole_run") {
         unavailable_metrics.push("Post-omission receiver loss: iperf3 control results omit the receiver's warm-up loss baseline".into());
     }
+    unavailable_metrics.extend(unseen_tail(&spec, &outcomes, streams)?);
     if spec.protocol == Protocol::Tcp && retransmits.is_none() {
         unavailable_metrics.push("TCP sender retransmit counter not supplied by the peer".into());
     }
     let encoded = serde_json::to_string(&server_result)?;
     let (server_result, server_result_truncated) = bounded_diagnostic(&encoded, 16 * 1024);
-    let loss_scope = (spec.protocol == Protocol::Udp).then(|| {
-        if spec.direction == Direction::Tx {
-            "whole_run".into()
-        } else {
-            "post_omit".into()
-        }
-    });
     Ok(TestResult {
         spec,
         attempts,
@@ -122,7 +120,7 @@ pub(super) fn build_result(
         rx_mbps,
         retransmits,
         loss_pct,
-        loss_scope,
+        loss_scope: loss_scope.map(Into::into),
         jitter_ms,
         server_result,
         server_result_truncated,
@@ -155,53 +153,106 @@ pub(super) fn bounded_diagnostic(text: &str, maximum: usize) -> (String, bool) {
     }
     (text[..end].into(), true)
 }
-fn udp_metrics(
+#[derive(Default)]
+struct UdpMetrics {
+    loss_pct: Option<f64>,
+    loss_scope: Option<&'static str>,
+    jitter_ms: Option<f64>,
+}
+
+fn datagrams<'a>(mut streams: impl Iterator<Item = &'a Value>, key: &str) -> Result<u64> {
+    streams.try_fold(0u64, |sum, stream| {
+        sum.checked_add(integer(stream, key)?)
+            .ok_or_else(|| bad("Datagram count overflow"))
+    })
+}
+
+/// Loss as a percentage. A receiver that saw nothing cannot count what it
+/// missed, so datagrams known to be sent then make the loss complete.
+fn loss_percent(errors: u64, packets: u64, sent_unseen: bool) -> Option<f64> {
+    if packets > 0 {
+        Some(errors as f64 * 100.0 / packets as f64)
+    } else {
+        sent_unseen.then_some(100.0)
+    }
+}
+
+/// The receiver counts up to the last datagram it saw. When the path fails during
+/// a test, the rest is missing from the loss, so the result says how much that is.
+fn unseen_tail(
     spec: &TestSpec,
     local: &[StreamOutcome],
     remote: &[Value],
-) -> Result<(Option<f64>, Option<f64>)> {
+) -> Result<Option<String>> {
+    if spec.protocol != Protocol::Udp || spec.direction != Direction::Tx {
+        return Ok(None);
+    }
+    let sent = local
+        .iter()
+        .map(|outcome| outcome.wire_packets)
+        .sum::<u64>();
+    let seen = datagrams(remote.iter(), "packets")?;
+    // Datagrams still under way when the test ends are normal.
+    let unseen = sent.saturating_sub(seen);
+    Ok((seen > 0 && unseen > sent / 10).then(|| {
+        format!("Loss after the last datagram the server saw: {unseen} of {sent} sent datagrams are not counted")
+    }))
+}
+
+fn udp_metrics(spec: &TestSpec, local: &[StreamOutcome], remote: &[Value]) -> Result<UdpMetrics> {
     if spec.protocol != Protocol::Udp {
-        return Ok((None, None));
+        return Ok(UdpMetrics::default());
     }
     if spec.direction != Direction::Tx {
-        let packets = local
-            .iter()
-            .filter(|o| !o.sender)
-            .map(|o| o.packets)
-            .sum::<u64>();
-        let errors = local
-            .iter()
-            .filter(|o| !o.sender)
-            .map(|o| o.errors)
-            .sum::<u64>();
-        let jitter = local
-            .iter()
-            .filter(|o| !o.sender)
-            .map(|o| o.jitter_seconds)
-            .reduce(f64::max);
-        return Ok((
-            (packets > 0).then(|| errors as f64 * 100.0 / packets as f64),
-            jitter.map(|j| j * 1000.0),
-        ));
+        let received = || local.iter().filter(|outcome| !outcome.sender);
+        let packets = received().map(|outcome| outcome.packets).sum::<u64>();
+        let errors = received().map(|outcome| outcome.errors).sum::<u64>();
+        let seen = received().map(|outcome| outcome.wire_packets).sum::<u64>();
+        let peers = remote.iter().filter(|stream| {
+            let id = stream.get("id").and_then(Value::as_u64);
+            received().any(|outcome| id == Some(outcome.id as u64))
+        });
+        let sent = datagrams(peers, "packets")?;
+        return Ok(UdpMetrics {
+            loss_pct: loss_percent(errors, packets, sent > seen),
+            loss_scope: Some("post_omit"),
+            jitter_ms: received()
+                .map(|outcome| outcome.jitter_seconds * 1000.0)
+                .reduce(f64::max),
+        });
     }
-    let packets = remote.iter().try_fold(0u64, |s, o| {
-        s.checked_add(integer(o, "packets")?)
-            .ok_or_else(|| bad("Packet count overflow"))
-    })?;
-    let errors = remote.iter().try_fold(0u64, |s, o| {
-        s.checked_add(integer(o, "errors")?)
-            .ok_or_else(|| bad("Loss count overflow"))
-    })?;
+    let mut packets = datagrams(remote.iter(), "packets")?;
+    let mut errors = datagrams(remote.iter(), "errors")?;
+    // Newer servers report how much of both counters belongs to the warm-up.
+    let baseline = |key| {
+        remote
+            .iter()
+            .map(|stream| stream.get(key).and_then(Value::as_u64))
+            .try_fold(0u64, |sum, value| sum.checked_add(value?))
+    };
+    let mut loss_scope = "whole_run";
+    if let (Some(omitted_packets), Some(omitted_errors)) =
+        (baseline("omitted_packets"), baseline("omitted_errors"))
+    {
+        packets = packets
+            .checked_sub(omitted_packets)
+            .ok_or_else(|| bad("Peer warm-up count exceeds packets"))?;
+        // A warm-up datagram that arrives late lowers the error count again.
+        errors = errors.saturating_sub(omitted_errors).min(packets);
+        loss_scope = "post_omit";
+    }
+    let sent = local.iter().any(|outcome| outcome.packets > 0);
     let jitter = remote
         .iter()
-        .map(|o| number(o, "jitter"))
+        .map(|stream| number(stream, "jitter"))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .reduce(f64::max);
-    Ok((
-        (packets > 0).then(|| errors as f64 * 100.0 / packets as f64),
-        jitter.map(|j| j * 1000.0),
-    ))
+    Ok(UdpMetrics {
+        loss_pct: loss_percent(errors, packets, sent),
+        loss_scope: Some(loss_scope),
+        jitter_ms: jitter.map(|jitter| jitter * 1000.0),
+    })
 }
 
 #[cfg(test)]
@@ -240,6 +291,82 @@ mod tests {
         assert_eq!(result.tx_mbps, Some(4.0));
         assert_eq!(result.rx_mbps, Some(2.4));
         assert_eq!(result.retransmits, None);
+    }
+    fn udp_spec(direction: Direction) -> TestSpec {
+        TestSpec {
+            protocol: Protocol::Udp,
+            direction,
+            omit_secs: 1,
+            ..spec()
+        }
+    }
+    fn udp_local(sender: bool, packets: u64, wire_packets: u64) -> Vec<StreamOutcome> {
+        vec![StreamOutcome {
+            sender,
+            packets,
+            wire_packets,
+            ..local().remove(0)
+        }]
+    }
+    fn peer(packets: u64, errors: u64) -> Value {
+        json!({"id":1,"bytes":0,"packets":packets,"errors":errors,"jitter":0,"start_time":0,"end_time":10})
+    }
+    fn measure(direction: Direction, local: Vec<StreamOutcome>, peer: Value) -> TestResult {
+        let server = json!({"streams":[peer]});
+        build_result(
+            udp_spec(direction),
+            1,
+            Duration::from_secs(12),
+            local,
+            server,
+        )
+        .unwrap()
+    }
+    #[test]
+    fn a_udp_test_that_loses_every_datagram_reports_full_loss() {
+        let sent = measure(Direction::Tx, udp_local(true, 900, 1000), peer(0, 0));
+        assert_eq!(sent.loss_pct, Some(100.0));
+        let received = measure(Direction::Rx, udp_local(false, 0, 0), peer(1000, 0));
+        assert_eq!(received.loss_pct, Some(100.0));
+        // Nothing was sent, so there is no loss to report.
+        let idle = measure(Direction::Tx, udp_local(true, 0, 0), peer(0, 0));
+        assert_eq!(idle.loss_pct, None);
+    }
+    #[test]
+    fn warm_up_loss_is_excluded_when_the_peer_reports_its_baseline() {
+        let mut stream = peer(94_178, 5_000);
+        let whole = measure(
+            Direction::Tx,
+            udp_local(true, 85_616, 94_178),
+            stream.clone(),
+        );
+        assert_eq!(whole.loss_scope.as_deref(), Some("whole_run"));
+        assert!(whole.loss_pct.unwrap() > 5.0);
+        assert_eq!(whole.unavailable_metrics.len(), 1);
+
+        stream["omitted_packets"] = 8_562.into();
+        stream["omitted_errors"] = 5_000.into();
+        let measured = measure(Direction::Tx, udp_local(true, 85_616, 94_178), stream);
+        assert_eq!(measured.loss_pct, Some(0.0));
+        assert_eq!(measured.loss_scope.as_deref(), Some("post_omit"));
+        assert!(measured.unavailable_metrics.is_empty());
+    }
+    #[test]
+    fn a_warm_up_datagram_that_arrives_late_keeps_the_result() {
+        let mut stream = peer(1_000, 0);
+        stream["omitted_packets"] = 100.into();
+        stream["omitted_errors"] = 1.into();
+        let measured = measure(Direction::Tx, udp_local(true, 900, 1_000), stream);
+        assert_eq!(measured.loss_pct, Some(0.0));
+    }
+    #[test]
+    fn a_path_that_fails_during_the_test_is_noted() {
+        let mut stream = peer(200, 0);
+        stream["omitted_packets"] = 100.into();
+        stream["omitted_errors"] = 0.into();
+        let measured = measure(Direction::Tx, udp_local(true, 900, 1_000), stream);
+        assert_eq!(measured.loss_pct, Some(0.0));
+        assert!(measured.unavailable_metrics[0].contains("800 of 1000"));
     }
     #[test]
     fn malformed_peer_results_fail() {

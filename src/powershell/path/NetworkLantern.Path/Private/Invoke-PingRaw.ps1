@@ -28,5 +28,5 @@ function Invoke-PingRaw {
 
   $toolArgs = if ($Protocol -eq 'IPv6') { & $ArgBuilder6 $HostName $Count } else { & $ArgBuilder4 $HostName $Count }
   if ($toolArgs -isnot [System.Array]) { $toolArgs = @($toolArgs) }
-  return Invoke-NativeToolWithTimeout -FilePath 'ping' -ArgumentList ([string[]]$toolArgs) -TimeoutSec $TimeoutSec
+  return Invoke-NativeToolWithTimeout -FilePath (Get-NativeSystemToolPath -Name PING) -ArgumentList ([string[]]$toolArgs) -TimeoutSec $TimeoutSec
 }

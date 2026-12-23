@@ -60,6 +60,7 @@ function requestFor(flow: Flow, input: Inputs): Request {
   const extra: unknown = JSON.parse(input.advanced || '{}');
   if (!extra || Array.isArray(extra) || typeof extra !== 'object') throw new Error('Additional settings must be a JSON object.');
   const override = extra as Json;
+  // The form always names the host list, so it overrides config/hosts.conf; an empty Host field fails planning.
   const path: Json = {
     hostsIPv4: input.family === 'IPv4' ? [input.host] : [],
     hostsIPv6: input.family === 'IPv6' ? [input.host] : [],
@@ -203,13 +204,14 @@ export function disabledControls(s: ControlState) {
   };
 }
 
-// A loaded workflow profile replaces the generated layers with the full envelope for single-capability flows.
-export function workflowRequest(flow: Flow, input: Inputs, loadedWorkflowEnvelope: boolean): Request {
+// A workflow envelope in the additional settings replaces the generated layers for single-capability flows.
+export function workflowRequest(flow: Flow, input: Inputs): Request {
   const request = requestFor(flow, input);
-  if (loadedWorkflowEnvelope && ['path', 'throughput', 'windows_tuning'].includes(flow)) {
+  const extra = JSON.parse(input.advanced || '{}') as Json;
+  if (extra.capability === 'workflow' && ['path', 'throughput', 'windows_tuning'].includes(flow)) {
     request.capability = 'workflow';
     request.workflow = flow;
-    request.layers = [JSON.parse(input.advanced) as Json];
+    request.layers = [extra];
   }
   return request;
 }
@@ -311,7 +313,8 @@ function planTargets(step: Json): string[] {
   const plan = record(step.plan);
   const config = record(plan.config);
   if (typeof config.target === 'string' && config.target) {
-    return [isCount(config.port) ? `${config.target}:${config.port}` : config.target];
+    const host = config.target.includes(':') ? `[${config.target}]` : config.target;
+    return [isCount(config.port) ? `${host}:${config.port}` : config.target];
   }
   const families = strings(plan.families);
   const ipv4 = strings(plan.ipv4_hosts);
@@ -341,8 +344,7 @@ export function planEntry(step: Json): PlanEntry {
   if (isCount(plan.estimated_test_seconds)) facts.push({ label: 'Nominal time', value: `≈ ${formatDuration(plan.estimated_test_seconds)}` });
   if (typeof plan.within_budget === 'boolean') {
     const limit = isCount(plan.max_total_tests) ? plan.max_total_tests : null;
-    if (!plan.within_budget) facts.push({ label: 'Budget', value: limit === null ? 'Over budget' : `Over the ${countLabel(limit, 'test')} limit`, tone: 'alert' });
-    else facts.push({ label: 'Budget', value: limit === null ? 'No limit set' : `Within ${countLabel(limit, 'test')}` });
+    facts.push({ label: 'Budget', value: limit === null ? 'No limit set' : `Within ${countLabel(limit, 'test')}` });
   }
   const rounds = strings(plan.rounds);
   if (rounds.length) facts.push({ label: rounds.length === 1 ? 'Round' : 'Rounds', value: rounds.join(', ') });
@@ -355,12 +357,31 @@ export function planEntry(step: Json): PlanEntry {
   if (capability === 'tuning' && typeof config.action === 'string') {
     facts.push({ label: 'Action', value: typeof config.profile === 'string' ? `${config.action} · ${config.profile}` : config.action });
   }
+  // The values this action writes (or the folder it reads), so they can be reviewed without the JSON.
+  if (capability === 'tuning' && config.action === 'Apply') {
+    const ports = Array.isArray(config.udpPorts) ? config.udpPorts.filter(isCount) : [];
+    if (ports.length) facts.push({ label: ports.length === 1 ? 'UDP port' : 'UDP ports', value: ports.join(', ') });
+    if (isCount(config.dscp)) facts.push({ label: 'DSCP', value: String(config.dscp) });
+    const apps = config.includeAppPolicies ? strings(config.appPaths) : [];
+    if (apps.length) facts.push({ label: apps.length === 1 ? 'Application' : 'Applications', value: apps.join('\n'), wide: true });
+  }
+  if (capability === 'tuning' && typeof config.action === 'string' && config.action !== 'Verify') {
+    const folder = typeof config.backupFolder === 'string' ? config.backupFolder : 'Default protected location';
+    facts.push({ label: 'Backup folder', value: folder, wide: true });
+  }
   if (typeof plan.requiresHelper === 'boolean') {
     facts.push({ label: 'Privileged helper', value: plan.requiresHelper ? 'Required' : 'Not required' });
   }
 
   const operations = (Array.isArray(plan.steps) ? plan.steps : []).map(record).filter(item => typeof item.kind === 'string')
-    .map(item => sentenceCase(item.kind as string) + (isCount(item.count) ? ` (${item.count.toLocaleString('en-US')})` : ''));
+    .map(item => {
+      const details = [
+        isCount(item.count) ? item.count.toLocaleString('en-US') : '',
+        isCount(item.dscp) ? `DSCP ${item.dscp}` : '',
+        typeof item.plan === 'string' ? item.plan : '',
+      ].filter(Boolean);
+      return sentenceCase(item.kind as string) + (details.length ? ` (${details.join(', ')})` : '');
+    });
   return { title: capabilityTitles[capability] ?? (capability ? sentenceCase(capability) : 'Plan'), facts, operations, warnings: strings(step.warnings) };
 }
 

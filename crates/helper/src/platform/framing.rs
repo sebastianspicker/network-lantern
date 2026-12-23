@@ -1,8 +1,32 @@
 //! Bounded length-prefixed JSON framing, shared with Unix transport tests.
-use crate::{HelperError, Result, protocol::MAX_FRAME_BYTES};
-use serde::Serialize;
-use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use crate::{
+    HelperError, Result,
+    protocol::{MAX_FRAME_BYTES, WireError},
+};
+use serde_json::Value;
+#[cfg(any(target_os = "linux", windows, test))]
+use {
+    serde::Serialize,
+    std::time::Duration,
+    tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+};
+
+/// Encodes a reply. One that is too large becomes an error the client can show, instead of
+/// a connection that closes without a word.
+pub(super) fn encode_response(result: Result<Value>) -> Result<Vec<u8>> {
+    let encode = |result: Result<Value>| {
+        serde_json::to_vec(&result.map_err(WireError::from))
+            .map_err(|e| HelperError::Protocol(e.to_string()))
+    };
+    let bytes = encode(result)?;
+    if bytes.len() <= MAX_FRAME_BYTES {
+        return Ok(bytes);
+    }
+    encode(Err(HelperError::Protocol(
+        "Helper response exceeds 1 MiB".into(),
+    )))
+}
+#[cfg(any(target_os = "linux", windows, test))]
 pub(super) async fn read_body<R: AsyncRead + Unpin>(
     reader: &mut R,
     length: usize,
@@ -20,18 +44,35 @@ pub(super) async fn read_body<R: AsyncRead + Unpin>(
         .map_err(|e| HelperError::transport("read frame body", e))?;
     Ok(bytes)
 }
+#[cfg(any(target_os = "linux", windows))]
+pub(super) async fn write_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    result: Result<Value>,
+    deadline: Duration,
+) -> Result<()> {
+    write_bytes(writer, &encode_response(result)?, deadline).await
+}
+#[cfg(any(target_os = "linux", windows, test))]
 pub(super) async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     value: &T,
     deadline: Duration,
 ) -> Result<()> {
     let bytes = serde_json::to_vec(value).map_err(|e| HelperError::Protocol(e.to_string()))?;
+    write_bytes(writer, &bytes, deadline).await
+}
+#[cfg(any(target_os = "linux", windows, test))]
+async fn write_bytes<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+    deadline: Duration,
+) -> Result<()> {
     if bytes.is_empty() || bytes.len() > MAX_FRAME_BYTES {
-        return Err(HelperError::Protocol("Response exceeds 1 MiB".into()));
+        return Err(HelperError::Protocol("Message exceeds 1 MiB".into()));
     }
     tokio::time::timeout(deadline, async {
         writer.write_u32(bytes.len() as u32).await?;
-        writer.write_all(&bytes).await?;
+        writer.write_all(bytes).await?;
         writer.flush().await
     })
     .await
@@ -43,6 +84,17 @@ pub(super) async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
 mod tests {
     use super::*;
     const DEADLINE: Duration = Duration::from_millis(20);
+
+    #[test]
+    fn an_oversized_response_becomes_a_readable_error() {
+        let decode = |bytes: Vec<u8>| -> std::result::Result<Value, WireError> {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        let small = encode_response(Ok(Value::from("ok"))).unwrap();
+        assert_eq!(decode(small).unwrap(), "ok");
+        let large = encode_response(Ok(Value::from("x".repeat(MAX_FRAME_BYTES)))).unwrap();
+        assert!(matches!(decode(large), Err(WireError::Protocol(_))));
+    }
 
     #[tokio::test]
     async fn validates_lengths_before_reading_or_allocating() {

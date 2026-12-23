@@ -15,8 +15,5 @@
     "@wdio/tauri-plugin": "^1.5.1",
     "typescript": "^7.0.2",
     "vite": "^8.4.1"
-  },
-  "overrides": {
-    "serialize-javascript": "7.0.5"
   }
 }

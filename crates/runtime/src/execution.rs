@@ -95,8 +95,32 @@ fn basic_reached_target(result: &lantern_path_basic::BasicRunResult) -> bool {
         .ping
         .iter()
         .any(|sample| sample.status == lantern_path_io::SampleStatus::Reply)
-        || result.trace.iter().any(|hop| hop.reached_destination)
+        || result.trace.iter().any(|hop| {
+            // A target that only rejects probes ends the path but answered nothing.
+            hop.reached_destination
+                && !hop
+                    .samples
+                    .iter()
+                    .any(|sample| sample.status == lantern_path_io::SampleStatus::Unreachable)
+        })
         || result.tcp_443_ok
+}
+
+/// Under `sudo` a relative folder would leave root-owned results, and a lock file
+/// that blocks every later run without `sudo`, wherever the shell happens to be.
+fn check_output(out: &Path, elevated: bool) -> Result<()> {
+    if cfg!(unix) && elevated && !out.is_absolute() {
+        return Err(Error::validation(format!(
+            "Runs with root rights need an absolute output folder; '{}' is relative (CLI: --out /absolute/path)",
+            out.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Whether a UDP ramp has found its limit: loss above the threshold.
+fn ramp_saturated(loss_pct: Option<f64>, threshold_pct: f64) -> bool {
+    loss_pct.is_some_and(|loss| loss > threshold_pct)
 }
 
 pub async fn execute_prepared(
@@ -124,13 +148,21 @@ async fn execute_prepared_with_exit_code(
     let preview = plan_request(value)?;
     let req = request(value)?;
     precheck(&req, &preview)?;
+    check_output(out, lantern_platform::is_elevated()?)?;
     let total = count(&preview);
     let run_id = handle.run_id.clone();
     let started = now();
     let elapsed = std::time::Instant::now();
     let root = out.join(&run_id);
     let lock_path = out.join(".measurement.lock");
-    let _lock = lantern_platform::SidecarLock::acquire(&lock_path, std::time::Duration::ZERO)?;
+    let _lock = lantern_platform::SidecarLock::acquire(&lock_path, std::time::Duration::ZERO)
+        .map_err(|error| match error.category {
+            ErrorCategory::Busy => Error::new(
+                ErrorCategory::Busy,
+                format!("Another measurement is writing to {}", out.display()),
+            ),
+            _ => error,
+        })?;
     std::fs::create_dir_all(&root)?;
     lantern_platform::check_path(&root)?;
     let run_log = (log::max_level() != log::LevelFilter::Off)
@@ -158,6 +190,7 @@ async fn execute_prepared_with_exit_code(
         completed: 0,
         failed: 0,
         skipped: 0,
+        interrupted: 0,
         threshold_breaches: 0,
         degraded: 0,
         warnings: Vec::new(),
@@ -208,8 +241,10 @@ async fn execute_prepared_with_exit_code(
         counts: Counts {
             failed: execution.failed,
             planned: total,
-            skipped: execution.skipped,
-            succeeded: execution.completed.saturating_sub(execution.failed),
+            skipped: execution.skipped + execution.interrupted,
+            succeeded: execution
+                .completed
+                .saturating_sub(execution.failed + execution.interrupted),
             total: execution.completed,
         },
         elapsed_seconds: elapsed.elapsed().as_secs_f64(),
@@ -250,12 +285,33 @@ struct Execution<'a> {
     completed: u64,
     failed: u64,
     skipped: u64,
+    /// Recorded measurements that a cancellation cut short: neither a success nor a failure.
+    interrupted: u64,
     threshold_breaches: u64,
     /// Measurements with failed stages that still produced reachability data.
     degraded: u64,
     warnings: Vec<String>,
     omitted_warnings: u64,
     seen_warnings: std::collections::HashSet<String>,
+}
+/// A note for a completed trace that the target never answered. The TTL10 round
+/// stops short on purpose.
+fn unreached_target(result: &lantern_path_trace::TraceRunResult) -> Option<String> {
+    let complete = result.status == lantern_path_trace::TraceRunStatus::Completed
+        && result.round != lantern_path_trace::TraceRound::Ttl10;
+    let answered = result.hops.iter().any(|hop| {
+        hop.responders
+            .iter()
+            .any(|responder| responder.address == result.target)
+    });
+    (complete && !answered).then(|| {
+        format!(
+            "{}: {} trace got no answer from the target {}",
+            result.host,
+            result.probe_type.name(),
+            result.target
+        )
+    })
 }
 /// Failure reasons from the serialized shapes of failed measurements, labelled by host or test.
 fn failure_messages(value: &Value) -> Vec<String> {
@@ -280,6 +336,10 @@ fn failure_messages(value: &Value) -> Vec<String> {
         if let Some(message) = error.as_str() {
             messages.push(format!("{label}: {message}"));
         }
+    }
+    // Tuning results keep the reasons in their own warnings.
+    for warning in value["Warnings"].as_array().into_iter().flatten() {
+        messages.extend(warning.as_str().map(str::to_owned));
     }
     match &value["error"] {
         Value::String(message) => messages.push(format!("{label}: {message}")),
@@ -311,12 +371,15 @@ impl Execution<'_> {
             self.warnings.push(message);
         }
     }
-    /// Counts a partly failed measurement and surfaces its stage errors.
-    fn degrade(&mut self, value: &Value) {
+    /// Records a partly failed measurement and surfaces its stage errors.
+    async fn record_degraded(&mut self, value: Value) -> Result<()> {
+        let messages = failure_messages(&value);
+        self.record(value, false).await?;
         self.degraded += 1;
-        for message in failure_messages(value) {
+        for message in messages {
             self.warn(message);
         }
+        Ok(())
     }
     fn finish_warnings(&mut self) {
         if self.omitted_warnings > 0 {
@@ -325,8 +388,17 @@ impl Execution<'_> {
             self.omitted_warnings = 0;
         }
     }
+    /// Writes one measurement record, then counts it: only what is on disk counts.
     async fn record(&mut self, value: Value, failed: bool) -> Result<()> {
-        self.completed += 1;
+        let index = self.completed + 1;
+        atomic_json(
+            &self.root.join(format!("measurement-{index:08}.json")),
+            &json!({
+                "schema_version":RECORD_VERSION,"provenance":Provenance::default(),"measurement":value
+            }),
+            REPORT_LIMIT,
+        )?;
+        self.completed = index;
         if failed {
             self.failed += 1;
             for message in failure_messages(&value) {
@@ -334,19 +406,9 @@ impl Execution<'_> {
             }
         }
         log::info!(
-            "measurement {} finished: {}",
-            self.completed,
+            "measurement {index} finished: {}",
             if failed { "failed" } else { "ok" }
         );
-        atomic_json(
-            &self
-                .root
-                .join(format!("measurement-{:08}.json", self.completed)),
-            &json!({
-                "schema_version":RECORD_VERSION,"provenance":Provenance::default(),"measurement":value
-            }),
-            REPORT_LIMIT,
-        )?;
         self.handle.progress(
             self.completed,
             Some(if failed {
@@ -355,6 +417,12 @@ impl Execution<'_> {
                 "Measurement complete"
             }),
         );
+        Ok(())
+    }
+    /// Keeps the partial record of a measurement that a cancellation cut short.
+    async fn record_interrupted(&mut self, value: Value) -> Result<()> {
+        self.record(value, false).await?;
+        self.interrupted += 1;
         Ok(())
     }
     fn run<'a>(
@@ -382,7 +450,11 @@ impl Execution<'_> {
                         &preflight,
                         REPORT_LIMIT,
                     )?;
-                    plan.config.target = address.to_string();
+                    // A link-local address needs its zone, which only the operator's text has.
+                    let link_local = matches!(address, std::net::IpAddr::V6(address) if address.is_unicast_link_local());
+                    if !link_local {
+                        plan.config.target = address.to_string();
+                    }
                     plan.config.ip_version = if address.is_ipv4() {
                         lantern_throughput::IpVersion::Ipv4
                     } else {
@@ -413,25 +485,30 @@ impl Execution<'_> {
                         {
                             Ok(result) => {
                                 if spec.phase == lantern_throughput::TestPhase::UdpSaturation
-                                    && result.loss_pct.is_some_and(|loss| {
-                                        loss >= plan.config.udp_loss_threshold_pct
-                                    })
+                                    && ramp_saturated(
+                                        result.loss_pct,
+                                        plan.config.udp_loss_threshold_pct,
+                                    )
                                 {
                                     saturated.insert((spec.dscp, spec.direction));
                                 }
                                 let breaches = thresholds.breaches(&result);
-                                if !breaches.is_empty() {
-                                    self.threshold_breaches += 1;
-                                }
+                                let breached = !breaches.is_empty();
                                 self.record(
                                     json!({"result": result, "threshold_breaches": breaches}),
                                     false,
                                 )
                                 .await?;
+                                self.threshold_breaches += u64::from(breached);
                             }
                             Err(error) => {
                                 if error.category == ErrorCategory::Cancelled {
+                                    self.skipped += 1;
                                     return Err(error);
+                                }
+                                // Higher rates would fail the same way, each after its own timeouts.
+                                if spec.phase == lantern_throughput::TestPhase::UdpSaturation {
+                                    saturated.insert((spec.dscp, spec.direction));
                                 }
                                 self.record(json!({"spec":spec,"error":error}), true)
                                     .await?;
@@ -457,17 +534,26 @@ impl Execution<'_> {
                                 item.host
                             );
                             match self.native.basic(&item, &settings, self.cancel).await {
+                                Ok(result)
+                                    if result.status
+                                        == lantern_path_basic::BasicRunStatus::Cancelled =>
+                                {
+                                    self.record_interrupted(json!(result)).await?;
+                                }
                                 Ok(result) => {
                                     let degraded = result.status
                                         != lantern_path_basic::BasicRunStatus::Completed
                                         || !result.failed_stages.is_empty();
                                     // Failed only when no stage reached the target at all.
                                     let reachable = basic_reached_target(&result);
-                                    let value = json!(result);
                                     if degraded && reachable {
-                                        self.degrade(&value);
+                                        self.record_degraded(json!(result)).await?;
+                                    } else {
+                                        self.record(json!(result), degraded).await?;
                                     }
-                                    self.record(value, degraded && !reachable).await?;
+                                }
+                                Err(error) if error.category == ErrorCategory::Cancelled => {
+                                    return Err(error);
                                 }
                                 Err(error) => {
                                     self.record(
@@ -490,17 +576,28 @@ impl Execution<'_> {
                                 item.host
                             );
                             match self.native.trace(&item, &settings, self.cancel).await {
+                                Ok(result)
+                                    if result.status
+                                        == lantern_path_trace::TraceRunStatus::Cancelled =>
+                                {
+                                    self.record_interrupted(json!(result)).await?;
+                                }
                                 Ok(result) => {
                                     let failed = result.hops.is_empty()
                                         || result.hops.iter().all(|h| h.statistics.received == 0);
-                                    let value = json!(result);
-                                    if !failed
-                                        && result.status
-                                            != lantern_path_trace::TraceRunStatus::Completed
-                                    {
-                                        self.degrade(&value);
+                                    if !failed && let Some(warning) = unreached_target(&result) {
+                                        self.warn(warning);
                                     }
-                                    self.record(value, failed).await?;
+                                    let degraded = result.status
+                                        != lantern_path_trace::TraceRunStatus::Completed;
+                                    if degraded && !failed {
+                                        self.record_degraded(json!(result)).await?;
+                                    } else {
+                                        self.record(json!(result), failed).await?;
+                                    }
+                                }
+                                Err(error) if error.category == ErrorCategory::Cancelled => {
+                                    return Err(error);
                                 }
                                 Err(error) => {
                                     self.record(
@@ -528,6 +625,11 @@ impl Execution<'_> {
                             .map_err(tuning_error)?
                     };
                     let failed = !result.success;
+                    if !failed {
+                        for warning in &result.warnings {
+                            self.warn(warning.clone());
+                        }
+                    }
                     self.record(json!(result), failed).await?;
                 }
                 Capability::Workflow => {
@@ -592,6 +694,10 @@ mod tests {
             ),
             ["t test 3: refused"]
         );
+        assert_eq!(
+            failure_messages(&json!({"Success":false,"Warnings":["QoS policy missing"]})),
+            ["QoS policy missing"]
+        );
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let manager = RunManager::default();
@@ -606,6 +712,7 @@ mod tests {
             completed: 0,
             failed: 0,
             skipped: 0,
+            interrupted: 0,
             threshold_breaches: 0,
             degraded: 0,
             warnings: Vec::new(),
@@ -623,6 +730,46 @@ mod tests {
         assert_eq!(execution.warnings.len(), 21);
         assert_eq!(execution.warnings[20], "… 6 more");
         assert!(execution.warnings[0].starts_with("host.invalid: Ping: native open raw ICMP"));
+    }
+    #[test]
+    fn root_runs_need_an_absolute_output_folder() {
+        assert_eq!(check_output(Path::new("logs"), true).is_err(), cfg!(unix));
+        assert!(check_output(Path::new("logs"), false).is_ok());
+        assert!(check_output(Path::new("/var/tmp/logs"), true).is_ok());
+    }
+    #[test]
+    fn a_ramp_ends_above_the_loss_limit_not_at_it() {
+        assert!(!ramp_saturated(Some(0.0), 0.0));
+        assert!(!ramp_saturated(Some(5.0), 5.0));
+        assert!(ramp_saturated(Some(5.1), 5.0));
+        assert!(!ramp_saturated(None, 5.0));
+    }
+    #[tokio::test]
+    async fn a_measurement_counts_only_once_its_record_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::canonicalize(dir.path()).unwrap().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let manager = RunManager::default();
+        let handle = manager.begin(1).unwrap();
+        let mut execution = Execution {
+            native: crate::native::NativeExecution::new(&handle.run_id)
+                .await
+                .unwrap(),
+            handle: &handle,
+            root: &file,
+            cancel: &handle.cancel,
+            completed: 0,
+            failed: 0,
+            skipped: 0,
+            interrupted: 0,
+            threshold_breaches: 0,
+            degraded: 0,
+            warnings: Vec::new(),
+            omitted_warnings: 0,
+            seen_warnings: Default::default(),
+        };
+        assert!(execution.record(json!({}), true).await.is_err());
+        assert_eq!((execution.completed, execution.failed), (0, 0));
     }
     #[tokio::test]
     async fn tuning_and_changed_plans_are_rejected_before_a_run_exists() {
@@ -669,6 +816,39 @@ mod tests {
         assert_eq!(summary["exit_code"], 143);
         assert_eq!(summary["status"], "Cancelled");
         assert_eq!(summary["counts"]["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_throughput_test_cut_short_counts_as_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cancel = CancellationToken::new();
+        let server_cancel = cancel.clone();
+        // Accepts the port check and the control connection, then never answers.
+        let server = std::thread::spawn(move || {
+            drop(listener.accept().unwrap());
+            let (mut control, _) = listener.accept().unwrap();
+            server_cancel.cancel();
+            let _ = std::io::copy(&mut control, &mut std::io::sink());
+        });
+        let request = json!({"capability":"throughput","layers":[{
+            "target":"127.0.0.1","port":port,"single_test":true,
+            "skip_reachability_check":true,"disable_mtu_probe":true
+        }]});
+        let code = std::sync::atomic::AtomicU8::new(130);
+        let (summary, status) =
+            execute_request_with_exit_code(&request, &root, &RunManager::default(), &cancel, &code)
+                .await
+                .unwrap();
+        server.join().unwrap();
+        assert_eq!(status, 130);
+        let counts = &summary["counts"];
+        assert_eq!(
+            (&counts["planned"], &counts["total"], &counts["skipped"]),
+            (&json!(1), &json!(0), &json!(1))
+        );
     }
 
     #[test]

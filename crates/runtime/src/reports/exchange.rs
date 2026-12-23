@@ -1,17 +1,22 @@
 //! Report comparison and standalone JSON export.
-use super::normalize::{NormalizedReport, read, supported_record_version};
+use super::normalize::{NormalizedReport, has_separate_measurements, read};
 use lantern_contracts::{Error, Provenance, RECORD_VERSION, Result};
 use lantern_platform::{REPORT_LIMIT, atomic_json, read_json};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+/// The change of a count, or `None` when it exceeds what JSON integers hold here.
+fn delta(baseline: Option<u64>, current: Option<u64>) -> Option<i64> {
+    let (baseline, current) = baseline.zip(current)?;
+    i64::try_from(i128::from(current) - i128::from(baseline)).ok()
+}
 pub fn compare(baseline: &NormalizedReport, current: &NormalizedReport) -> Value {
     json!({
         "baseline_timestamp":baseline.timestamp,"current_timestamp":current.timestamp,
         "baseline_status":baseline.status,"current_status":current.status,
         "status_changed": baseline.status.zip_ref(&current.status).map(|(a,b)|a!=b),
-        "failed_delta":baseline.failed.zip(current.failed).map(|(a,b)|i128::from(b)-i128::from(a)),
-        "total_delta":baseline.total.zip(current.total).map(|(a,b)|i128::from(b)-i128::from(a)),
+        "failed_delta":delta(baseline.failed, current.failed),
+        "total_delta":delta(baseline.total, current.total),
         "baseline_elapsed":baseline.elapsed_seconds,"current_elapsed":current.elapsed_seconds,
         "baseline_provenance":baseline.provenance,"current_provenance":current.provenance
     })
@@ -35,7 +40,8 @@ pub(super) fn export(report: &NormalizedReport, destination: &Path) -> Result<()
 
 /// Export a native run together with its persisted measurements, preserving partial failures.
 /// The standalone JSON format shares the reader's explicit 16 MiB file limit.
-pub fn export_file(source: &Path, destination: &Path) -> Result<()> {
+/// Returns the absolute path of the new file.
+pub fn export_file(source: &Path, destination: &Path) -> Result<PathBuf> {
     if destination.try_exists()? {
         return Err(Error::validation(format!(
             "Export destination {} already exists; choose a new file",
@@ -43,15 +49,7 @@ pub fn export_file(source: &Path, destination: &Path) -> Result<()> {
         )));
     }
     let mut report = read(source)?;
-    if report
-        .data
-        .get("schema_version")
-        .is_some_and(supported_record_version)
-        && report.data.get("run_id").is_some_and(Value::is_string)
-        && source
-            .file_name()
-            .is_some_and(|name| name == "summary.json")
-    {
+    if has_separate_measurements(&report.data, source) {
         let total = report.total.unwrap_or(0);
         let mut bytes = serde_json::to_vec(&report)
             .map_err(|e| Error::validation(e.to_string()))?
@@ -80,7 +78,8 @@ pub fn export_file(source: &Path, destination: &Path) -> Result<()> {
         }
         report.data["results"] = Value::Array(rows);
     }
-    export(&report, destination)
+    export(&report, destination)?;
+    Ok(std::path::absolute(destination)?)
 }
 #[cfg(test)]
 mod tests {
@@ -129,6 +128,52 @@ mod tests {
         assert_eq!(page["total"], 2);
         assert_eq!(page["rows"][0]["measurement"]["bytes"], 42);
         assert!(page["rows"][1]["error"].is_object());
+    }
+    #[test]
+    fn an_export_named_like_a_summary_keeps_its_measurements() {
+        let dir =
+            tempfile::tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let source = dir.path().join("summary.json");
+        atomic_json(
+            &source,
+            &json!({"schema_version":1,"run_id":"fixture","counts":{"total":1}}),
+            REPORT_LIMIT,
+        )
+        .unwrap();
+        atomic_json(
+            &dir.path().join("measurement-00000001.json"),
+            &json!({"measurement":{"bytes":42}}),
+            REPORT_LIMIT,
+        )
+        .unwrap();
+        let copy = dir.path().join("copy").join("summary.json");
+        export_file(&source, &copy).unwrap();
+        let page = read_page(&copy, 0, 20).unwrap();
+        assert_eq!(page["rows"][0]["measurement"]["bytes"], 42);
+        let again = dir.path().join("again.json");
+        export_file(&copy, &again).unwrap();
+        let page = read_page(&again, 0, 20).unwrap();
+        assert_eq!(page["rows"][0]["measurement"]["bytes"], 42);
+    }
+    #[test]
+    fn comparing_extreme_counts_leaves_the_delta_out() {
+        let report = |total: u64| {
+            let mut report = read_value(
+                json!({"schema_version":1,"run_id":"r","counts":{"total":0,"failed":0}}),
+            );
+            report.total = Some(total);
+            report
+        };
+        let result = compare(&report(u64::MAX), &report(0));
+        assert!(result["total_delta"].is_null());
+        assert_eq!(compare(&report(5), &report(3))["total_delta"], -2);
+    }
+    fn read_value(value: Value) -> NormalizedReport {
+        let dir =
+            tempfile::tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let path = dir.path().join("report.json");
+        atomic_json(&path, &value, REPORT_LIMIT).unwrap();
+        read(&path).unwrap()
     }
     #[test]
     fn export_refuses_to_overwrite_an_existing_file() {

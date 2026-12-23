@@ -387,7 +387,8 @@ pub fn parse_icmp_response(
         (None, None)
     };
     let next_hop_mtu = match (family, icmp[0], icmp[1]) {
-        (AddressFamily::Ipv4, 3, 4) => Some(u32::from(be_u16(&icmp[6..8]))),
+        // Routers without RFC 1191 support leave the MTU field zero.
+        (AddressFamily::Ipv4, 3, 4) => Some(u32::from(be_u16(&icmp[6..8]))).filter(|mtu| *mtu != 0),
         (AddressFamily::Ipv6, 2, _) => Some(be_u32(&icmp[4..8])),
         _ => None,
     };
@@ -701,6 +702,26 @@ mod tests {
         let key = ProbeKey::ports(AddressFamily::Ipv4, TransportProtocol::Udp, 50000, 33434);
         assert_eq!(parsed.kind, IcmpKind::TimeExceeded);
         assert!(parsed.correlates(&key));
+    }
+
+    #[test]
+    fn fragmentation_needed_without_an_mtu_reports_none() {
+        let mut packet = vec![
+            0x45, 0, 0, 56, 0, 0, 0, 0, 64, 1, 0, 0, 198, 51, 100, 1, 192, 0, 2, 1,
+        ];
+        packet.extend_from_slice(&[3, 4, 0, 0, 0, 0, 0, 0]);
+        packet.extend_from_slice(&[
+            0x45, 0, 0, 28, 0, 0, 0, 0, 1, 17, 0, 0, 192, 0, 2, 1, 203, 0, 113, 8,
+        ]);
+        packet.extend_from_slice(&[0xc3, 0x50, 0x82, 0x9a, 0, 8, 0, 0]);
+        let parse = |bytes: &[u8]| parse_icmp_response(bytes, AddressFamily::Ipv4).unwrap();
+        assert_eq!(parse(&packet).next_hop_mtu, None);
+        packet[27] = 200;
+        assert_eq!(parse(&packet).next_hop_mtu, Some(200));
+        // No prefix of a valid message may panic the parser.
+        for length in 0..packet.len() {
+            let _ = parse_icmp_response(&packet[..length], AddressFamily::Ipv4);
+        }
     }
 
     #[test]

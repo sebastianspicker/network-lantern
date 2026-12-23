@@ -2,11 +2,12 @@
 
 use super::{
     HelperStatus, RegistrationState,
-    framing::{read_body, write_frame},
+    admission::Admission,
+    framing::{read_body, write_frame, write_response},
 };
 use crate::{
     HelperError, HelperServer, Result,
-    protocol::{AuthorizedRequest, OperationResult, SignedFrame, WireError},
+    protocol::{AuthorizedRequest, HelperOperation, OperationResult, SignedFrame, WireError},
     server::PeerIdentity,
 };
 use rand::RngCore;
@@ -21,13 +22,13 @@ use std::{
         io::{AsRawHandle, FromRawHandle},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::Semaphore,
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
@@ -41,13 +42,12 @@ use windows_sys::Win32::{
         Authorization::{
             ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
             ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
-            SE_FILE_OBJECT, SetNamedSecurityInfoW,
+            SE_FILE_OBJECT,
         },
         DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetSecurityDescriptorControl,
-        GetSecurityDescriptorDacl, GetSecurityDescriptorGroup, GetSecurityDescriptorOwner,
-        GetTokenInformation, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
-        TOKEN_QUERY, TOKEN_USER, TokenUser,
+        GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, RevertToSelf,
+        SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SetFileSecurityW, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
     },
     Storage::FileSystem::{CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL},
     System::{
@@ -61,7 +61,9 @@ use windows_sys::Win32::{
 
 mod service;
 
-const PIPE: &str = r"\\.\pipe\NetworkLantern.Helper.v1";
+/// Only administrators can create a pipe under this prefix, so no other program can take
+/// the name first.
+const PIPE: &str = r"\\.\pipe\ProtectedPrefix\Administrators\NetworkLantern.Helper.v1";
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const CANCELLATION_GRACE: Duration = Duration::from_secs(10);
 const SERVER_CLEANUP_GRACE: Duration = Duration::from_secs(12);
@@ -96,17 +98,23 @@ pub(super) async fn status() -> Result<HelperStatus> {
             detail: Some("Windows helper service is not registered".into()),
         });
     }
-    let reachable = exchange(Message::Status, &CancellationToken::new(), FRAME_TIMEOUT)
+    let reply = exchange(Message::Status, &CancellationToken::new(), FRAME_TIMEOUT)
         .await
-        .is_ok();
+        .ok();
+    let reachable = reply.is_some();
+    let quarantined = reply.is_some_and(|reply| reply["quarantined"] == true);
     let credential = load_secret().is_ok();
     Ok(HelperStatus {
         registration: RegistrationState::Registered,
         service_reachable: reachable,
-        authorized: reachable && credential,
+        authorized: reachable && credential && !quarantined,
         detail: Some(
-            if reachable && credential {
+            if quarantined {
+                super::QUARANTINED
+            } else if reachable && credential {
                 "LocalSystem service and owner-scoped credential verified"
+            } else if service::is_stopped().unwrap_or(false) {
+                "The helper is registered but not running, for example after a restart; register again to start it"
             } else {
                 "Service is registered but its protected transport or credential is unavailable"
             }
@@ -182,6 +190,7 @@ pub(super) async fn request(
         HelperError::Protocol(format!("decode signed request for cancellation: {error}"))
     })?;
     let run_id = authorized.run_id;
+    let is_tuning = matches!(authorized.operation, HelperOperation::ExecuteTuning { .. });
     let transport_token = CancellationToken::new();
     let operation = exchange(
         Message::Operation { frame },
@@ -201,9 +210,14 @@ pub(super) async fn request(
             if cancel.await.is_err() {
                 return Err(HelperError::Cancelled);
             }
-            tokio::time::timeout(CANCELLATION_GRACE, &mut operation)
-                .await
-                .map_err(|_| HelperError::Cancelled)??
+            if is_tuning {
+                // A change that has begun completes or rolls back; wait to learn which.
+                operation.await?
+            } else {
+                tokio::time::timeout(CANCELLATION_GRACE, &mut operation)
+                    .await
+                    .map_err(|_| HelperError::Cancelled)??
+            }
         }
     };
     serde_json::from_value(value)
@@ -280,8 +294,7 @@ pub(crate) fn remove_service() -> Result<()> {
 struct Service {
     server: HelperServer,
     owner_sid: String,
-    admission: Arc<Semaphore>,
-    removal: Mutex<Option<OwnedSemaphorePermit>>,
+    admission: Admission,
 }
 
 impl Service {
@@ -292,37 +305,24 @@ impl Service {
         cancel: CancellationToken,
     ) -> Result<Value> {
         match message {
-            Message::Status => {
-                Ok(json!({"protocol": 1, "active": self.admission.available_permits() == 0}))
-            }
+            Message::Status => Ok(json!({
+                "protocol": 1,
+                "active": self.admission.is_active(),
+                "quarantined": self.server.is_quarantined(),
+            })),
             Message::PrepareRemoval => {
-                let permit = self.admission.clone().try_acquire_owned().map_err(|_| {
-                    HelperError::Scope("An operation is active; helper removal is refused".into())
-                })?;
-                *self
-                    .removal
-                    .lock()
-                    .map_err(|_| HelperError::Protocol("removal lock poisoned".into()))? =
-                    Some(permit);
+                self.admission.prepare_removal()?;
                 Ok(json!({"removal_prepared": true}))
             }
             Message::AbortRemoval => {
-                let released = self
-                    .removal
-                    .lock()
-                    .map_err(|_| HelperError::Protocol("removal lock poisoned".into()))?
-                    .take()
-                    .is_some();
-                Ok(json!({"removal_aborted": released}))
+                Ok(json!({"removal_aborted": self.admission.abort_removal()?}))
             }
             Message::CancelRun { run_id } => Ok(json!({
                 "run_id": run_id,
                 "cancelled": self.server.cancel_run(run_id),
             })),
             Message::Operation { frame } => {
-                let _permit = self.admission.clone().try_acquire_owned().map_err(|_| {
-                    HelperError::Scope("Another helper operation or removal is active".into())
-                })?;
+                let _permit = self.admission.operation()?;
                 serde_json::to_value(self.server.handle(frame, peer, cancel).await?).map_err(
                     |error| HelperError::Protocol(format!("encode operation result: {error}")),
                 )
@@ -336,19 +336,28 @@ pub(super) async fn serve(server: HelperServer, stop: CancellationToken) -> Resu
     let service = Arc::new(Service {
         server,
         owner_sid,
-        admission: Arc::new(Semaphore::new(1)),
-        removal: Mutex::new(None),
+        admission: Admission::new(),
     });
     let slots = Arc::new(Semaphore::new(64));
     let mut tasks = JoinSet::new();
     let mut pipe = create_pipe(&service.owner_sid, true)?;
+    let mut failure = None;
     loop {
         while tasks.try_join_next().is_some() {}
         tokio::select! {
             _ = stop.cancelled() => break,
             connected = pipe.connect() => {
                 // Replace the instance before anything else so clients never find the pipe absent.
-                let next = create_pipe(&service.owner_sid, false)?;
+                let next = super::retry(50, Duration::from_millis(100), &stop, || {
+                    create_pipe(&service.owner_sid, false)
+                });
+                let next = match next.await {
+                    Ok(next) => next,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                };
                 let connected_pipe = std::mem::replace(&mut pipe, next);
                 if let Err(error) = connected {
                     eprintln!("accept Windows helper client: {error}");
@@ -368,7 +377,7 @@ pub(super) async fn serve(server: HelperServer, stop: CancellationToken) -> Resu
     })
     .await;
     tasks.abort_all();
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }
 
 async fn serve_connection(
@@ -404,13 +413,15 @@ async fn serve_connection(
         _ = stop.cancelled() => { cancelled.cancel(); tokio::time::timeout(SERVER_CLEANUP_GRACE, &mut operation).await.unwrap_or(Err(HelperError::Cancelled)) },
         _ = pipe.read(&mut unexpected) => {
             cancelled.cancel();
-            let _ = tokio::time::timeout(SERVER_CLEANUP_GRACE, &mut operation).await;
+            // The server limits how long a probe may take to stop. A tuning change keeps its
+            // slot until it is done, so that no removal can start before.
+            let _ = operation.await;
             return Err(HelperError::Cancelled);
         },
         value = tokio::time::timeout(OPERATION_TIMEOUT, &mut operation) => value.unwrap_or_else(|_| Err(HelperError::Protocol("operation deadline exceeded".into()))),
     };
     drop(guard);
-    write_frame(&mut pipe, &result.map_err(WireError::from), FRAME_TIMEOUT).await?;
+    write_response(&mut pipe, result, FRAME_TIMEOUT).await?;
     pipe.shutdown()
         .await
         .map_err(|error| HelperError::transport("finish Windows helper response", error))
@@ -726,55 +737,26 @@ fn purge_state() -> Result<()> {
         .map_err(|error| HelperError::transport("remove Windows helper data directory", error))
 }
 
+/// Sets the descriptor exactly as given. `SetNamedSecurityInfoW` applies the inheritance
+/// model and marks the DACL as auto-inherited, which `validate_protected_path` refuses.
 fn protect_path(path: &Path, sddl: &str) -> Result<()> {
-    let mut wide_path = path
+    let wide_path = path
         .as_os_str()
         .encode_wide()
         .chain(Some(0))
         .collect::<Vec<_>>();
     with_security_descriptor(sddl, |attributes| {
-        let descriptor = unsafe { (*attributes).lpSecurityDescriptor };
-        let mut owner: PSID = std::ptr::null_mut();
-        let mut group: PSID = std::ptr::null_mut();
-        let mut owner_defaulted = 0;
-        let mut group_defaulted = 0;
-        let mut present = 0;
-        let mut defaulted = 0;
-        let mut dacl = std::ptr::null_mut();
-        if unsafe { GetSecurityDescriptorOwner(descriptor, &mut owner, &mut owner_defaulted) } == 0
-            || owner.is_null()
-            || unsafe { GetSecurityDescriptorGroup(descriptor, &mut group, &mut group_defaulted) }
-                == 0
-            || group.is_null()
-            || unsafe {
-                GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
-            } == 0
-            || present == 0
-        {
-            return Err(last("read helper security descriptor"));
-        }
-        let status = unsafe {
-            SetNamedSecurityInfoW(
-                wide_path.as_mut_ptr(),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION
-                    | GROUP_SECURITY_INFORMATION
-                    | DACL_SECURITY_INFORMATION
-                    | PROTECTED_DACL_SECURITY_INFORMATION,
-                owner,
-                group,
-                dacl,
-                std::ptr::null(),
+        let set = unsafe {
+            SetFileSecurityW(
+                wide_path.as_ptr(),
+                OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                (*attributes).lpSecurityDescriptor,
             )
         };
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(HelperError::transport(
-                "protect helper path",
-                std::io::Error::from_raw_os_error(status as i32),
-            ))
+        if set == 0 {
+            return Err(last("protect helper path"));
         }
+        Ok(())
     })?;
     validate_protected_path(path, sddl)
 }

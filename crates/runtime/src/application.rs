@@ -3,7 +3,7 @@ use crate::{
     config,
     errors::{helper_error, internal, throughput_error, tuning_error},
     path_config,
-    request::{Capability, request},
+    request::{Capability, Request, request},
     workflow::{self, Step, Workflow, WorkflowPlan},
 };
 use lantern_contracts::{Error, Result};
@@ -11,18 +11,19 @@ use lantern_throughput::{ServerCapabilities, SuiteConfig, ThroughputPlan};
 use serde_json::{Value, json};
 
 pub async fn doctor() -> Value {
-    let helper = helper_operation("status")
-        .await
-        .unwrap_or_else(|e| json!({"error":e}));
-    let helper_ready =
-        helper["service_reachable"].as_bool() == Some(true) && helper["authorized"] == true;
+    let status = lantern_helper::HelperClient::new().status().await;
+    let ready = status.as_ref().is_ok_and(helper_ready);
+    let helper = match status {
+        Ok(status) => json!(status),
+        Err(error) => json!({"error":helper_error(error)}),
+    };
     let access = lantern_path_io::native_access();
     let tuning_reason = if cfg!(windows) {
         "Windows native providers; mutations require the registered helper and a verified backup"
     } else {
         "Windows tuning requires a Windows host; plans and saved recovery records remain readable"
     };
-    let mut capabilities = socket_capabilities(&access, helper_ready);
+    let mut capabilities = socket_capabilities(&access, ready);
     capabilities["tuning"] = json!({"available":cfg!(windows),"reason":tuning_reason});
     json!({
         "application":"network-lantern","version":env!("CARGO_PKG_VERSION"),
@@ -33,6 +34,10 @@ pub async fn doctor() -> Value {
         "capabilities":capabilities,
         "probes_performed":false
     })
+}
+/// Whether live runs will use the registered helper, by the rule execution applies.
+pub(crate) fn helper_ready(status: &lantern_helper::HelperStatus) -> bool {
+    status.service_reachable && status.authorized
 }
 /// Path and throughput readiness from the sockets this process can open (no packets sent).
 fn socket_capabilities(access: &lantern_path_io::NativeAccess, helper_ready: bool) -> Value {
@@ -174,7 +179,8 @@ fn build_plan(value: &Value) -> Result<Value> {
     let req = request(value)?;
     match req.capability {
         Capability::Throughput => {
-            let (plan, warnings, thresholds) = throughput(&req.layers, req.strict)?;
+            let (plan, mut warnings, thresholds) = throughput(&req.layers, req.strict)?;
+            warnings.extend(lantern_throughput::ramp_warning(&plan.config));
             Ok(
                 json!({"capability":"throughput","plan":plan,"warnings":warnings,"thresholds":thresholds}),
             )
@@ -185,6 +191,7 @@ fn build_plan(value: &Value) -> Result<Value> {
                 req.strict,
                 req.capability == Capability::PathTrace,
             )?;
+            warnings.extend(config.unused_settings(req.capability == Capability::PathTrace));
             let plan = if req.capability == Capability::PathBasic {
                 serde_json::to_value(config.basic()?.0).unwrap()
             } else {
@@ -198,23 +205,16 @@ fn build_plan(value: &Value) -> Result<Value> {
             }))
         }
         Capability::Workflow => {
-            let mut profile = json!({});
-            let mut explicit = json!({});
-            for layer in &req.layers {
-                let normalized = workflow_layer(layer)?;
-                if explicit != json!({}) {
-                    deep_merge(&mut profile, &explicit);
-                }
-                explicit = normalized;
-            }
-            let plan = resolve_workflow(
-                req.workflow.unwrap_or_default(),
-                &profile,
-                &explicit,
-                req.strict,
-            )?;
+            let workflow = req.workflow.unwrap_or_default();
+            let layers = req
+                .layers
+                .iter()
+                .map(|layer| workflow_layer(layer, workflow))
+                .collect::<Result<Vec<_>>>()?;
+            let plan = resolve_workflow(workflow, &layers, req.strict)?;
             let mut steps = Vec::new();
-            let mut warnings = plan.warnings.clone();
+            let mut warnings = unused_flags(&req.layers, workflow);
+            warnings.extend(plan.warnings.iter().cloned());
             for step in &plan.steps {
                 let step = plan_request(&step_request(step, req.strict))?;
                 for warning in step["warnings"].as_array().into_iter().flatten() {
@@ -260,61 +260,92 @@ fn build_plan(value: &Value) -> Result<Value> {
 /// Resolves a workflow, validating its throughput section as a strict throughput request.
 pub(crate) fn resolve_workflow(
     workflow: Workflow,
-    profile: &Value,
-    explicit: &Value,
+    layers: &[Value],
     strict: bool,
 ) -> Result<WorkflowPlan> {
-    workflow::plan(
-        workflow,
-        profile,
-        explicit,
-        strict,
-        check_workflow_throughput,
-    )
+    workflow::plan(workflow, layers, strict, check_workflow_throughput)
 }
 pub(crate) fn check_workflow_throughput(layer: &Value) -> Result<()> {
     plan_request(&json!({"capability":"throughput","layers":[layer],"strict":true})).map(|_| ())
 }
-/// Merges nested objects from `source` into `target`; other values replace.
-fn deep_merge(target: &mut Value, source: &Value) {
-    if let (Some(target), Some(source)) = (target.as_object_mut(), source.as_object()) {
-        for (k, v) in source {
-            if v.is_object() {
-                let entry = target.entry(k).or_insert_with(|| json!({}));
-                deep_merge(entry, v);
-            } else {
-                target.insert(k.clone(), v.clone());
-            }
+/// Settings that a workflow accepts outside its sections: the CLI's flags.
+const WORKFLOW_FLAGS: [&str; 8] = [
+    "target",
+    "port",
+    "protocol",
+    "max_total_tests",
+    "duration_secs",
+    "omit_secs",
+    "single_test",
+    "bidirectional",
+];
+/// Notes on flat settings that no step of the workflow reads.
+fn unused_flags(layers: &[Value], workflow: Workflow) -> Vec<String> {
+    WORKFLOW_FLAGS
+        .iter()
+        .filter(|flag| match workflow {
+            Workflow::Triage | Workflow::Throughput | Workflow::Baseline => false,
+            Workflow::Path => **flag != "target",
+            Workflow::WindowsTuning => true,
+        })
+        .filter(|flag| layers.iter().any(|layer| layer.get(flag).is_some()))
+        .map(|flag| format!("'{flag}' has no effect in this workflow"))
+        .collect()
+}
+/// The path settings of a request, layer by layer; `None` when it probes no path hosts.
+pub(crate) fn path_layers(req: &Request) -> Result<Option<Vec<Value>>> {
+    let workflow = match req.capability {
+        Capability::PathBasic | Capability::PathTrace => return Ok(Some(req.layers.clone())),
+        Capability::Workflow => req.workflow.unwrap_or_default(),
+        Capability::Throughput | Capability::Tuning => return Ok(None),
+    };
+    if matches!(workflow, Workflow::Throughput | Workflow::WindowsTuning) {
+        return Ok(None);
+    }
+    let mut sections = Vec::new();
+    for layer in &req.layers {
+        if let Value::Object(layer) = workflow_layer(layer, workflow)? {
+            sections.extend(
+                layer
+                    .into_iter()
+                    .filter(|(name, value)| name.eq_ignore_ascii_case("path") && value.is_object())
+                    .map(|(_, value)| value),
+            );
         }
     }
+    Ok(Some(sections))
 }
-/// Moves flat throughput overrides into the workflow's `throughput` section.
-fn workflow_layer(layer: &Value) -> Result<Value> {
+/// Moves flat overrides into the workflow section they belong to: `target` names
+/// the host of the Path workflow, everything else throughput.
+fn workflow_layer(layer: &Value, workflow: Workflow) -> Result<Value> {
     let mut value = layer.clone();
     let object = value
         .as_object_mut()
         .ok_or_else(|| Error::validation("Workflow settings must be an object"))?;
-    for (from, to) in [
-        ("target", "target"),
-        ("port", "port"),
-        ("protocol", "protocol"),
-        ("max_total_tests", "maxTotalTests"),
-        ("duration_secs", "duration_secs"),
-        ("omit_secs", "omit_secs"),
-        ("single_test", "single_test"),
-        ("bidirectional", "bidirectional"),
-    ] {
-        if let Some(v) = object.remove(from) {
-            let throughput = object
-                .entry("throughput")
+    let plain = |name: &str| name.replace('_', "").to_ascii_lowercase();
+    for key in WORKFLOW_FLAGS {
+        if let Some(value) = object.remove(key) {
+            let wanted = if key == "target" && workflow == Workflow::Path {
+                "path"
+            } else {
+                "throughput"
+            };
+            let name = object
+                .keys()
+                .find(|name| name.eq_ignore_ascii_case(wanted))
+                .map_or_else(|| wanted.to_owned(), Clone::clone);
+            let section = object
+                .entry(name)
                 .or_insert_with(|| json!({}))
                 .as_object_mut()
                 .ok_or_else(|| {
-                    Error::validation(
-                        "Workflow section 'throughput' must be an object when applying overrides",
-                    )
+                    Error::validation(format!(
+                        "Workflow section '{wanted}' must be an object when applying overrides"
+                    ))
                 })?;
-            throughput.insert(to.into(), v);
+            // The flag replaces the same setting in any legacy spelling.
+            section.retain(|name, _| plain(name) != plain(key));
+            section.insert(key.into(), value);
         }
     }
     Ok(value)
@@ -367,6 +398,64 @@ mod tests {
                 }
             }
         }
+    }
+    fn workflow_plan(workflow: &str, layers: Value) -> Value {
+        plan_request(&json!({"capability":"workflow","workflow":workflow,"layers":layers})).unwrap()
+    }
+    #[test]
+    fn later_layers_win_whatever_spelling_a_key_uses() {
+        let plan = workflow_plan(
+            "path",
+            json!([
+                {"path":{"hosts_ipv4":["conf.invalid"]}},
+                {"path":{"hostsIPv4":["mine.invalid"]}},
+                {}
+            ]),
+        );
+        assert_eq!(
+            plan["steps"][0]["plan"]["ipv4_hosts"],
+            json!(["mine.invalid"])
+        );
+
+        for spelling in ["max_total_tests", "maxTotalTests", "maxtotaltests"] {
+            let mut layer = json!({"target":"h.invalid","max_total_tests":5,"throughput":{}});
+            layer["throughput"][spelling] = json!(1000);
+            let plan = workflow_plan("baseline", json!([layer]));
+            assert_eq!(plan["steps"][1]["plan"]["max_total_tests"], 5, "{spelling}");
+        }
+    }
+    #[test]
+    fn target_names_the_host_of_a_path_workflow() {
+        let plan = workflow_plan("path", json!([{"target":"192.0.2.1"}]));
+        assert_eq!(plan["steps"][0]["plan"]["ipv4_hosts"], json!(["192.0.2.1"]));
+        assert_eq!(plan["steps"].as_array().unwrap().len(), 1);
+        assert_eq!(plan["warnings"], json!([]));
+        let unused = workflow_plan("path", json!([{"target":"192.0.2.1","port":8443}]));
+        assert_eq!(
+            unused["warnings"],
+            json!(["'port' has no effect in this workflow"])
+        );
+        let baseline = workflow_plan("baseline", json!([{"target":"192.0.2.1"}]));
+        assert_eq!(
+            baseline["steps"][1]["plan"]["config"]["target"],
+            "192.0.2.1"
+        );
+        assert_ne!(
+            baseline["steps"][0]["plan"]["ipv4_hosts"],
+            json!(["192.0.2.1"])
+        );
+    }
+    #[test]
+    fn an_authorized_helper_is_recognised() {
+        let mut status = lantern_helper::HelperStatus {
+            registration: lantern_helper::RegistrationState::Registered,
+            service_reachable: true,
+            authorized: true,
+            detail: None,
+        };
+        assert!(helper_ready(&status));
+        status.authorized = false;
+        assert!(!helper_ready(&status));
     }
     #[test]
     fn doctor_reports_socket_access_instead_of_assuming_it() {

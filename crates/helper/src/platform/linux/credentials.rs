@@ -54,8 +54,19 @@ fn directory(create: bool) -> Result<File> {
                     .into(),
             ));
         }
+        if create && index >= 2 {
+            open_to_all(&directory)?;
+        }
     }
     Ok(directory)
+}
+/// The unit's `UMask=0077` would leave a new directory closed to the user whose key it
+/// holds. Everyone may pass through; each key itself stays private to its owner.
+fn open_to_all(directory: &File) -> Result<()> {
+    if unsafe { libc::fchmod(directory.as_raw_fd(), 0o755) } != 0 {
+        return Err(io("open credential directory to its users"));
+    }
+    Ok(())
 }
 pub fn read(uid: u32) -> Result<[u8; 32]> {
     read_from(&directory(false)?, uid)
@@ -259,6 +270,20 @@ mod tests {
                 if source.kind() == std::io::ErrorKind::NotFound
         ));
         revoke_in(&directory, uid).unwrap();
+    }
+
+    #[test]
+    fn a_directory_created_under_a_strict_umask_is_opened() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("clients");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        open_to_all(&File::open(&path).unwrap()).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
     }
 
     #[test]

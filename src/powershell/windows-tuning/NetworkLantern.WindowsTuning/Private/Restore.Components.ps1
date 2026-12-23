@@ -64,8 +64,10 @@ function Restore-NetworkTuningNicFromBackup {
   }
 
   $hadFailure = $false
+  $skippedRows = $false
   $didWork = $false
   try {
+    $physicalAdapters = @(Get-NetworkTuningCurrentPhysicalAdapterName)
     $data = @(Read-NetworkTuningBoundedTextFile -Path $csv -MaximumBytes $script:NetworkTuningMaxCsvBackupBytes | ConvertFrom-Csv -ErrorAction Stop)
     $firstRow = $data | Select-Object -First 1
     if (-not $firstRow -or -not ($firstRow.PSObject.Properties.Name -contains 'Adapter')) {
@@ -75,7 +77,15 @@ function Restore-NetworkTuningNicFromBackup {
 
     $adapters = $data | Select-Object -ExpandProperty Adapter -Unique
     foreach ($adapter in $adapters) {
-      foreach ($property in ($data | Where-Object { $_.Adapter -eq $adapter })) {
+      # Restore only what Apply changes; other properties may have been edited since the backup.
+      $properties = @($data | Where-Object { $_.Adapter -eq $adapter -and $_.RegistryKeyword -in $script:NetworkTuningNicKeywordsTier1 })
+      if ($properties.Count -eq 0) { continue }
+      if ($adapter -notin $physicalAdapters) {
+        $skippedRows = $true
+        Write-Warning -Message ("NIC settings of adapter '{0}' were not restored because it is missing or not a physical adapter." -f $adapter)
+        continue
+      }
+      foreach ($property in $properties) {
         try {
           if (-not [string]::IsNullOrEmpty($property.RegistryKeyword) -and [string]$property.RegistryValue -ceq 'System.String[]') {
             # Older backups serialized the value array as its type name; there is nothing valid to restore.
@@ -83,22 +93,25 @@ function Restore-NetworkTuningNicFromBackup {
             continue
           }
           if (-not [string]::IsNullOrEmpty($property.RegistryKeyword) -and -not [string]::IsNullOrEmpty($property.RegistryValue)) {
+            $current = @(Get-NetAdapterAdvancedProperty -Name $adapter -ErrorAction Stop |
+                Where-Object { [string]$_.RegistryKeyword -ceq [string]$property.RegistryKeyword })
+            if ($current.Count -eq 0) {
+              $skippedRows = $true
+              Write-Warning -Message ("NIC property '{0}' was not restored because adapter '{1}' no longer has it." -f $property.RegistryKeyword, $adapter)
+              continue
+            }
+            if ($current.Count -eq 1 -and (@($current[0].RegistryValue) -join ';') -ceq [string]$property.RegistryValue) {
+              continue
+            }
             if ($PSCmdlet.ShouldProcess($adapter, ("Restore NIC advanced property keyword: {0}" -f $property.RegistryKeyword))) {
               $didWork = $true
-              Set-NetAdapterAdvancedProperty -Name $adapter -RegistryKeyword $property.RegistryKeyword -RegistryValue ([string[]]($property.RegistryValue -split ';')) -NoRestart -ErrorAction Stop | Out-Null
-            }
-            continue
-          }
-          if (-not [string]::IsNullOrEmpty($property.DisplayName)) {
-            if ($PSCmdlet.ShouldProcess($adapter, ("Restore NIC advanced property: {0}" -f $property.DisplayName))) {
-              $didWork = $true
-              Set-NetAdapterAdvancedProperty -Name $adapter -DisplayName $property.DisplayName -DisplayValue $property.DisplayValue -NoRestart -ErrorAction Stop | Out-Null
+              Set-NetAdapterAdvancedProperty -InputObject $current -RegistryValue ([string[]]($property.RegistryValue -split ';')) -NoRestart -ErrorAction Stop | Out-Null
             }
             continue
           }
         } catch {
           $hadFailure = $true
-          Write-Verbose -Message ("NIC property restore failed: {0} ({1})" -f $adapter, $property.DisplayName)
+          Write-Warning -Message ("NIC property '{0}' on adapter '{1}' was not restored: {2}" -f $property.RegistryKeyword, $adapter, $_.Exception.Message)
         }
       }
     }
@@ -107,12 +120,12 @@ function Restore-NetworkTuningNicFromBackup {
     return Get-NetworkTuningRestoreComponentResult -Status 'Warn' -Message 'NIC advanced restore failed during CSV import or parsing.'
   }
 
-  if (-not $didWork) {
-    return Get-NetworkTuningRestoreComponentResult -Status 'Skipped' -Message 'NIC advanced restore skipped by ShouldProcess.'
+  if ($hadFailure -or $skippedRows) {
+    return Get-NetworkTuningRestoreComponentResult -Status 'Warn' -Message 'One or more NIC properties were not restored.'
   }
 
-  if ($hadFailure) {
-    return Get-NetworkTuningRestoreComponentResult -Status 'Warn' -Message 'One or more NIC properties failed to restore.'
+  if (-not $didWork) {
+    return Get-NetworkTuningRestoreComponentResult -Status 'Skipped' -Message 'No NIC advanced property was changed (nothing differed, or ShouldProcess declined).'
   }
 
   return Get-NetworkTuningRestoreComponentResult -Status 'OK' -Message 'NIC advanced properties restored.'
@@ -131,8 +144,14 @@ function Restore-NetworkTuningRscFromBackup {
   $didWork = $false
   $rowFailed = $false
   try {
+    $physicalAdapters = @(Get-NetworkTuningCurrentPhysicalAdapterName)
     foreach ($row in @(Read-NetworkTuningBoundedTextFile -Path $rscFile -MaximumBytes $script:NetworkTuningMaxCsvBackupBytes | ConvertFrom-Csv -ErrorAction Stop)) {
       if ([string]::IsNullOrWhiteSpace($row.Name)) {
+        continue
+      }
+      if ([string]$row.Name -notin $physicalAdapters) {
+        $rowFailed = $true
+        Write-Warning -Message ("RSC on adapter '{0}' was not restored because it is missing or not a physical adapter." -f $row.Name)
         continue
       }
       $ipv4Enabled = [string]$row.IPv4Enabled -ieq 'True'
@@ -159,12 +178,12 @@ function Restore-NetworkTuningRscFromBackup {
       }
     }
   } catch {
-    Write-Verbose -Message 'RSC restore failed.'
+    Write-Warning -Message ("RSC state was not restored: {0}" -f $_.Exception.Message)
     return Get-NetworkTuningRestoreComponentResult -Status 'Warn' -Message 'RSC restore failed.'
   }
 
   if ($rowFailed) {
-    return Get-NetworkTuningRestoreComponentResult -Status 'Warn' -Message 'RSC restore failed for one or more adapters.'
+    return Get-NetworkTuningRestoreComponentResult -Status 'Warn' -Message 'RSC was not restored on one or more adapters.'
   }
 
   if (-not $didWork) {

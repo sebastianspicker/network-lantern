@@ -10,6 +10,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Whether the parent asked for hang-ups to be ignored, as `nohup` does.
+#[cfg(unix)]
+pub fn hangup_ignored() -> bool {
+    let mut current = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: without a new action the call only fills `current`, which is read after success.
+    unsafe {
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), current.as_mut_ptr()) == 0
+            && current.assume_init().sa_sigaction == libc::SIG_IGN
+    }
+}
+
 #[cfg(test)]
 use std::cell::Cell;
 
@@ -50,6 +61,39 @@ fn injected_atomic_error(stage: &str) -> Error {
 
 pub const PROFILE_LIMIT: usize = 1024 * 1024;
 pub const REPORT_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Names the file in an I/O error; the operating system's message does not.
+fn at(path: &Path, error: std::io::Error) -> Error {
+    Error::new(
+        Error::from(std::io::Error::from(error.kind())).category,
+        format!("{}: {error}", path.display()),
+    )
+}
+
+/// Flushes a file or directory to stable storage. Some volumes, such as network
+/// shares on macOS, support only the plain flush and others none for directories.
+fn flush(file: &File) -> std::io::Result<()> {
+    let result = file.sync_all();
+    #[cfg(unix)]
+    if let Err(error) = &result
+        && is_unsupported_sync(error)
+    {
+        use std::os::fd::AsRawFd;
+        return match unsafe { libc::fsync(file.as_raw_fd()) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        };
+    }
+    result
+}
+
+#[cfg(unix)]
+fn is_unsupported_sync(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENOTSUP | libc::ENOTTY | libc::EINVAL)
+    )
+}
 
 /// Refuse links throughout an existing path, including dangling links.
 /// This is unprivileged best-effort revalidation, not a privileged recovery primitive.
@@ -120,21 +164,30 @@ pub fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
         use std::os::unix::fs::OpenOptionsExt;
         file.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = file.open(path)?;
+    let file = file.open(path).map_err(|e| at(path, e))?;
     if !file.metadata()?.is_file() {
-        return Err(Error::validation("Expected a regular file"));
+        return Err(Error::validation(format!(
+            "{}: expected a regular file",
+            path.display()
+        )));
     }
     let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| at(path, e))?;
     if bytes.len() > limit {
-        return Err(Error::validation(format!("File exceeds {limit} bytes")));
+        return Err(Error::validation(format!(
+            "{}: file exceeds {limit} bytes",
+            path.display()
+        )));
     }
     Ok(bytes)
 }
 pub fn read_json(path: &Path, limit: usize) -> Result<Value> {
     let bytes = read_bounded(path, limit)?;
     let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
-    serde_json::from_slice(bytes).map_err(|e| Error::validation(format!("Invalid JSON: {e}")))
+    serde_json::from_slice(bytes)
+        .map_err(|e| Error::validation(format!("{}: invalid JSON: {e}", path.display())))
 }
 pub fn atomic_json<T: Serialize>(path: &Path, value: &T, limit: usize) -> Result<()> {
     let mut output = BoundedJson {
@@ -176,20 +229,20 @@ pub fn atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
+    fs::create_dir_all(parent).map_err(|e| at(parent, e))?;
     check_path(path)?;
-    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|e| at(parent, e))?;
     #[cfg(test)]
     if take_atomic_fault(AtomicFault::PartialWrite) {
         staged.write_all(&bytes[..bytes.len() / 2])?;
         return Err(injected_atomic_error("partial write"));
     }
-    staged.write_all(bytes)?;
+    staged.write_all(bytes).map_err(|e| at(path, e))?;
     #[cfg(test)]
     if take_atomic_fault(AtomicFault::StagedSync) {
         return Err(injected_atomic_error("staged file sync"));
     }
-    staged.as_file().sync_all()?;
+    flush(staged.as_file()).map_err(|e| at(path, e))?;
     #[cfg(all(test, unix))]
     if take_atomic_fault(AtomicFault::SymlinkSwap) {
         let original = path.with_extension("swap-original");
@@ -202,9 +255,13 @@ pub fn atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     if take_atomic_fault(AtomicFault::Replace) {
         return Err(injected_atomic_error("replace"));
     }
-    staged.persist(path).map_err(|e| Error::from(e.error))?;
+    staged.persist(path).map_err(|e| at(path, e.error))?;
+    // The file is in place; a volume that cannot flush directories is no failure.
     #[cfg(unix)]
-    File::open(parent)?.sync_all()?;
+    match flush(&File::open(parent)?) {
+        Err(error) if !is_unsupported_sync(&error) => return Err(at(parent, error)),
+        _ => {}
+    }
     Ok(())
 }
 /// Keep the sidecar inode stable across atomic data replacement. Drop releases the OS lock.
@@ -215,7 +272,7 @@ impl SidecarLock {
     pub fn acquire(path: &Path, timeout: Duration) -> Result<Self> {
         check_path(path)?;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).map_err(|e| at(parent, e))?;
         }
         check_path(path)?;
         let mut options = OpenOptions::new();
@@ -227,7 +284,7 @@ impl SidecarLock {
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let file = options.open(path)?;
+        let file = options.open(path).map_err(|e| at(path, e))?;
         if !file.metadata()?.is_file() {
             return Err(Error::validation("Lock must be a regular file"));
         }
@@ -238,12 +295,13 @@ impl SidecarLock {
                 Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < timeout => {
                     thread::sleep(Duration::from_millis(25))
                 }
-                Err(e) => {
+                Err(std::fs::TryLockError::WouldBlock) => {
                     return Err(Error::new(
                         ErrorCategory::Busy,
-                        format!("Could not acquire sidecar lock: {e}"),
+                        format!("Another process holds the lock {}", path.display()),
                     ));
                 }
+                Err(std::fs::TryLockError::Error(e)) => return Err(at(path, e)),
             }
         }
     }
@@ -341,6 +399,22 @@ mod tests {
         assert_only_entry(dir.path(), "store.json");
     }
 
+    #[test]
+    fn file_errors_name_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("missing.json");
+        let error = read_json(&path, 1024).unwrap_err();
+        assert!(error.message.contains("missing.json"), "{error}");
+        assert_eq!(error.category, ErrorCategory::Prerequisite);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn only_an_unsupported_flush_falls_back() {
+        let error = std::io::Error::from_raw_os_error;
+        assert!(is_unsupported_sync(&error(libc::ENOTSUP)));
+        assert!(!is_unsupported_sync(&error(libc::EIO)));
+        assert!(!is_unsupported_sync(&error(libc::ENOSPC)));
+    }
     #[test]
     fn bounded_reads_and_preserve_on_serialization_failure() {
         let dir = tempdir();

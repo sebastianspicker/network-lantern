@@ -1,5 +1,5 @@
 use crate::{Result, TuningError, plan::valid_windows_exe};
-use quick_xml::{Reader, events::Event};
+use quick_xml::{Reader, XmlVersion, events::Event};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
@@ -54,9 +54,9 @@ pub fn parse_tcpip_qos_backup(bytes: &[u8]) -> Result<RegistryBackup> {
 }
 
 /// Renders a `.reg` export of HKLM keys (given as relative paths) in the format
-/// the registry parsers accept.
+/// the registry parsers accept. A string with a line break or NUL cannot be written.
 #[cfg(any(windows, test))]
-pub fn render_registry_export(groups: &[(&str, Vec<(&str, RegistryValue)>)]) -> String {
+pub fn render_registry_export(groups: &[(&str, Vec<(&str, RegistryValue)>)]) -> Result<String> {
     let mut output = String::from("Windows Registry Editor Version 5.00\r\n");
     for (key, values) in groups {
         output.push_str(&format!("\r\n[HKEY_LOCAL_MACHINE\\{key}]\r\n"));
@@ -66,6 +66,11 @@ pub fn render_registry_export(groups: &[(&str, Vec<(&str, RegistryValue)>)]) -> 
                 RegistryValue::Dword(value) => {
                     output.push_str(&format!("\"{name}\"=dword:{value:08x}\r\n"))
                 }
+                RegistryValue::String(value) if value.contains(['\0', '\r', '\n']) => {
+                    return invalid(&format!(
+                        "registry value {name} contains a control character"
+                    ));
+                }
                 RegistryValue::String(value) => output.push_str(&format!(
                     "\"{name}\"=\"{}\"\r\n",
                     value.replace('\\', "\\\\").replace('"', "\\\"")
@@ -73,7 +78,7 @@ pub fn render_registry_export(groups: &[(&str, Vec<(&str, RegistryValue)>)]) -> 
             }
         }
     }
-    output
+    Ok(output)
 }
 
 fn parse_registry_sections(
@@ -197,25 +202,17 @@ fn parse_reg_string(data: &str) -> Result<String> {
     Ok(result)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "Type")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QosPolicySpec {
     Port {
-        #[serde(rename = "Name")]
         name: String,
-        #[serde(rename = "Protocol")]
         protocol: String,
-        #[serde(rename = "Port")]
         port: u16,
-        #[serde(rename = "Dscp")]
         dscp: u8,
     },
     App {
-        #[serde(rename = "Name")]
         name: String,
-        #[serde(rename = "AppPath")]
         app_path: String,
-        #[serde(rename = "Dscp")]
         dscp: u8,
     },
 }
@@ -227,7 +224,15 @@ impl QosPolicySpec {
         }
     }
 
-    #[cfg(windows)]
+    /// Equal apart from the case of the name, which the provider ignores.
+    #[cfg(any(windows, test))]
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        self.name().eq_ignore_ascii_case(other.name())
+            && self.port_parts() == other.port_parts()
+            && self.app_parts() == other.app_parts()
+    }
+
+    #[cfg(any(windows, test))]
     pub(crate) fn port_parts(&self) -> Option<(&str, u16, u8)> {
         match self {
             Self::Port {
@@ -240,7 +245,7 @@ impl QosPolicySpec {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn app_parts(&self) -> Option<(&str, u8)> {
         match self {
             Self::App { app_path, dscp, .. } => Some((app_path, *dscp)),
@@ -248,7 +253,7 @@ impl QosPolicySpec {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn port(name: String, protocol: String, port: u16, dscp: u8) -> Self {
         Self::Port {
             name,
@@ -258,7 +263,7 @@ impl QosPolicySpec {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn app(name: String, app_path: String, dscp: u8) -> Self {
         Self::App {
             name,
@@ -268,6 +273,94 @@ impl QosPolicySpec {
     }
 }
 
+/// Encodes policies in the CLIXML subset that both engines read.
+#[cfg(any(windows, test))]
+pub fn write_qos_clixml(policies: &[QosPolicySpec]) -> String {
+    let mut xml = String::from("<Objs><LST>");
+    for policy in policies {
+        xml.push_str("<Obj><MS>");
+        xml_field(&mut xml, "Name", policy.name());
+        if let Some((protocol, port, dscp)) = policy.port_parts() {
+            xml_field(&mut xml, "Type", "Port");
+            xml_field(&mut xml, "Protocol", protocol);
+            xml_field(&mut xml, "Port", &port.to_string());
+            xml_field(&mut xml, "Dscp", &dscp.to_string());
+        } else if let Some((app_path, dscp)) = policy.app_parts() {
+            xml_field(&mut xml, "Type", "App");
+            xml_field(&mut xml, "AppPath", app_path);
+            xml_field(&mut xml, "Dscp", &dscp.to_string());
+        }
+        xml.push_str("</MS></Obj>");
+    }
+    xml.push_str("</LST></Objs>");
+    xml
+}
+
+#[cfg(any(windows, test))]
+fn xml_field(output: &mut String, name: &str, value: &str) {
+    output.push_str(&format!("<S N=\"{name}\">"));
+    let mut characters = value.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            '"' => output.push_str("&quot;"),
+            '\'' => output.push_str("&apos;"),
+            // CLIXML reads `_x0041_` as a character code, so a literal `_x` is escaped.
+            '_' if matches!(characters.peek(), Some('x' | 'X')) => output.push_str("_x005F_"),
+            other => output.push(other),
+        }
+    }
+    output.push_str("</S>");
+}
+
+/// Decodes the `_xHHHH_` escapes of CLIXML strings, each one UTF-16 code unit.
+fn decode_clixml(text: &str) -> Result<String> {
+    if !text.contains("_x") && !text.contains("_X") {
+        return Ok(text.to_owned());
+    }
+    let units = text.encode_utf16().collect::<Vec<_>>();
+    let mut output = Vec::with_capacity(units.len());
+    let mut index = 0;
+    while index < units.len() {
+        let escape = units.get(index..index + 7).and_then(|escape| {
+            let text = String::from_utf16(escape).ok()?;
+            let digits = text
+                .strip_prefix("_x")
+                .or_else(|| text.strip_prefix("_X"))?
+                .strip_suffix('_')?;
+            digits
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+                .then(|| u16::from_str_radix(digits, 16).ok())?
+        });
+        output.push(escape.unwrap_or(units[index]));
+        index += if escape.is_some() { 7 } else { 1 };
+    }
+    String::from_utf16(&output)
+        .map_err(|_| TuningError::BackupInvalid("invalid QoS CLIXML escape".into()))
+}
+
+/// The character of a predefined entity or character reference.
+fn resolve_reference(reference: &quick_xml::events::BytesRef) -> Option<char> {
+    if let Ok(Some(character)) = reference.resolve_char_ref() {
+        return Some(character);
+    }
+    match &**reference {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => None,
+    }
+}
+
+/// Longer than any start tag of either engine. Reading attributes takes quadratic time.
+const MAX_START_TAG: usize = 1024;
+const MAX_PROPERTY: usize = 32 * 1024;
+
 pub fn parse_qos_clixml(bytes: &[u8]) -> Result<Vec<QosPolicySpec>> {
     if bytes.len() as u64 > super::MAX_QOS_BYTES {
         return invalid("QoS CLIXML exceeds 4 MiB");
@@ -275,10 +368,9 @@ pub fn parse_qos_clixml(bytes: &[u8]) -> Result<Vec<QosPolicySpec>> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| TuningError::BackupInvalid("QoS CLIXML must be UTF-8".into()))?;
     let mut reader = Reader::from_str(text.trim_start_matches('\u{feff}'));
-    reader.config_mut().trim_text(true);
-    let mut stack = Vec::<Vec<u8>>::new();
+    let mut stack = Vec::<String>::new();
     let mut item: Option<BTreeMap<String, String>> = None;
-    let mut property: Option<(String, Vec<u8>)> = None;
+    let mut property: Option<(String, String)> = None;
     let mut raw_items = Vec::new();
     loop {
         match reader.read_event() {
@@ -286,8 +378,11 @@ pub fn parse_qos_clixml(bytes: &[u8]) -> Result<Vec<QosPolicySpec>> {
                 if stack.len() >= 32 || !allowed_xml_tag(event.name().as_ref()) {
                     return invalid("QoS CLIXML has an unsupported element or depth");
                 }
-                let name = event.name().as_ref().to_vec();
-                if name.as_slice() == b"MS" {
+                if event.len() > MAX_START_TAG {
+                    return invalid("QoS CLIXML start tag is too long");
+                }
+                let name = event.name().as_ref().to_owned();
+                if name == "MS" {
                     if item.is_some() {
                         return invalid("QoS CLIXML has nested property bags");
                     }
@@ -299,10 +394,10 @@ pub fn parse_qos_clixml(bytes: &[u8]) -> Result<Vec<QosPolicySpec>> {
                         let attribute = attribute.map_err(|_| {
                             TuningError::BackupInvalid("invalid QoS CLIXML attribute".into())
                         })?;
-                        if attribute.key.as_ref() == b"N" {
+                        if attribute.key.as_ref() == "N" {
                             prop_name = Some(
                                 attribute
-                                    .unescape_value()
+                                    .normalized_value(XmlVersion::Implicit1_0)
                                     .map_err(|_| {
                                         TuningError::BackupInvalid(
                                             "invalid QoS property name".into(),
@@ -316,7 +411,7 @@ pub fn parse_qos_clixml(bytes: &[u8]) -> Result<Vec<QosPolicySpec>> {
                         if item.is_none() || property.is_some() {
                             return invalid("QoS CLIXML property is outside an item");
                         }
-                        property = Some((prop_name, Vec::new()));
+                        property = Some((prop_name, String::new()));
                     }
                 }
                 stack.push(name);
@@ -328,26 +423,33 @@ pub fn parse_qos_clixml(bytes: &[u8]) -> Result<Vec<QosPolicySpec>> {
             }
             Ok(Event::Text(value)) => {
                 if let Some((_, text)) = property.as_mut() {
-                    let value = value.decode().map_err(|_| {
-                        TuningError::BackupInvalid("invalid QoS CLIXML text".into())
-                    })?;
-                    if text.len() + value.len() > 32 * 1024 {
+                    if text.len() + value.len() > MAX_PROPERTY {
                         return invalid("QoS CLIXML property is too long");
                     }
-                    text.extend_from_slice(value.as_bytes());
+                    text.push_str(&value);
+                }
+            }
+            Ok(Event::GeneralRef(reference)) => {
+                let character = resolve_reference(&reference).ok_or_else(|| {
+                    TuningError::BackupInvalid("QoS CLIXML has an unknown entity".into())
+                })?;
+                if let Some((_, text)) = property.as_mut() {
+                    if text.len() + character.len_utf8() > MAX_PROPERTY {
+                        return invalid("QoS CLIXML property is too long");
+                    }
+                    text.push(character);
                 }
             }
             Ok(Event::End(event)) => {
                 let name = stack
                     .pop()
                     .ok_or_else(|| TuningError::BackupInvalid("unbalanced QoS CLIXML".into()))?;
-                if name.as_slice() != event.name().as_ref() {
+                if name != event.name().as_ref() {
                     return invalid("unbalanced QoS CLIXML");
                 }
                 if scalar_tag(&name) && property.is_some() {
                     let (name, value) = property.take().expect("checked");
-                    let value = String::from_utf8(value)
-                        .map_err(|_| TuningError::BackupInvalid("invalid QoS text".into()))?;
+                    let value = decode_clixml(&value)?;
                     if item
                         .as_mut()
                         .expect("property requires item")
@@ -357,7 +459,7 @@ pub fn parse_qos_clixml(bytes: &[u8]) -> Result<Vec<QosPolicySpec>> {
                         return invalid("QoS CLIXML has duplicate fields");
                     }
                 }
-                if name.as_slice() == b"MS" {
+                if name == "MS" {
                     raw_items.push(item.take().expect("MS created item"));
                     if raw_items.len() > 512 {
                         return invalid("QoS CLIXML has more than 512 policies");
@@ -465,27 +567,27 @@ fn managed_name(name: &str) -> bool {
     crate::native::managed_qos_name(name, &[name.to_owned()])
 }
 
-fn allowed_xml_tag(name: &[u8]) -> bool {
+fn allowed_xml_tag(name: &str) -> bool {
     matches!(
         name,
-        b"Objs"
-            | b"Obj"
-            | b"TN"
-            | b"T"
-            | b"TNRef"
-            | b"LST"
-            | b"MS"
-            | b"S"
-            | b"I32"
-            | b"I64"
-            | b"U32"
-            | b"U64"
-            | b"B"
+        "Objs"
+            | "Obj"
+            | "TN"
+            | "T"
+            | "TNRef"
+            | "LST"
+            | "MS"
+            | "S"
+            | "I32"
+            | "I64"
+            | "U32"
+            | "U64"
+            | "B"
     )
 }
 
-fn scalar_tag(name: &[u8]) -> bool {
-    matches!(name, b"S" | b"I32" | b"I64" | b"U32" | b"U64" | b"B")
+fn scalar_tag(name: &str) -> bool {
+    matches!(name, "S" | "I32" | "I64" | "U32" | "U64" | "B")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -498,17 +600,47 @@ pub struct NicAdvancedRow {
     pub registry_value: String,
 }
 
+/// Column names and `True`/`False` as the legacy engine writes them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct RscRow {
+    #[serde(rename = "Name")]
     pub name: String,
-    #[serde(deserialize_with = "deserialize_legacy_bool")]
+    #[serde(rename = "IPv4Enabled", with = "legacy_bool")]
     pub ipv4_enabled: bool,
-    #[serde(deserialize_with = "deserialize_legacy_bool")]
+    #[serde(rename = "IPv6Enabled", with = "legacy_bool")]
     pub ipv6_enabled: bool,
 }
 
+impl RscRow {
+    /// What Restore has to switch, as (IPv4, IPv6) for enabling and for disabling.
+    #[cfg(any(windows, test))]
+    pub fn changes_from(&self, ipv4: bool, ipv6: bool) -> [(bool, bool); 2] {
+        [
+            (self.ipv4_enabled && !ipv4, self.ipv6_enabled && !ipv6),
+            (!self.ipv4_enabled && ipv4, !self.ipv6_enabled && ipv6),
+        ]
+    }
+}
+
+/// The registry values of a NIC property in one CSV field, separated by `;` as in
+/// legacy backups.
+#[cfg(any(windows, test))]
+pub fn join_registry_values(values: &[String]) -> String {
+    values.join(";")
+}
+#[cfg(any(windows, test))]
+pub fn split_registry_values(field: &str) -> Vec<String> {
+    field.split(';').map(str::to_owned).collect()
+}
+
 impl NicAdvancedRow {
+    /// Older PowerShell versions exported the type name in place of the value.
+    #[cfg(any(windows, test))]
+    pub(crate) fn has_registry_value(&self) -> bool {
+        !self.registry_keyword.is_empty() && self.registry_value != "System.String[]"
+    }
+
     /// Shared by the writer and the validator: a row Restore can write back.
     pub fn is_restorable(&self) -> bool {
         let has_keyword = !self.registry_keyword.trim().is_empty();
@@ -544,10 +676,20 @@ pub struct NicCsv {
 }
 
 /// Encodes the restorable rows, up to the validator's row limit.
+///
+/// Restore needs only the keyword and its value. A row without display text loses its
+/// display name too, because both engines refuse a name without a text.
 #[cfg(any(windows, test))]
 pub fn write_nic_csv(rows: impl IntoIterator<Item = NicAdvancedRow>) -> Result<NicCsv> {
-    let (mut rows, skipped): (Vec<_>, Vec<_>) =
-        rows.into_iter().partition(NicAdvancedRow::is_restorable);
+    let (mut rows, skipped): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .map(|mut row| {
+            if row.display_value.trim().is_empty() {
+                row.display_name.clear();
+            }
+            row
+        })
+        .partition(NicAdvancedRow::is_restorable);
     let truncated = rows.len().saturating_sub(MAX_NIC_ROWS);
     rows.truncate(MAX_NIC_ROWS);
     let mut output = NicCsv {
@@ -558,20 +700,36 @@ pub fn write_nic_csv(rows: impl IntoIterator<Item = NicAdvancedRow>) -> Result<N
     if rows.is_empty() {
         return Ok(output);
     }
+    output.bytes = write_csv(&rows, "NIC")?;
+    Ok(output)
+}
+
+pub const MAX_RSC_ROWS: usize = 64;
+
+/// Encodes RSC rows; empty when there are none.
+#[cfg(any(windows, test))]
+pub fn write_rsc_csv(rows: &[RscRow]) -> Result<Vec<u8>> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    write_csv(rows, "RSC")
+}
+
+#[cfg(any(windows, test))]
+fn write_csv<T: Serialize>(rows: &[T], label: &str) -> Result<Vec<u8>> {
     let mut writer = csv::Writer::from_writer(Vec::new());
     for row in rows {
         writer
             .serialize(row)
-            .map_err(|error| TuningError::BackupInvalid(format!("encode NIC CSV: {error}")))?;
+            .map_err(|error| TuningError::BackupInvalid(format!("encode {label} CSV: {error}")))?;
     }
-    output.bytes = writer
+    writer
         .into_inner()
-        .map_err(|error| TuningError::BackupInvalid(format!("finish NIC CSV: {error}")))?;
-    Ok(output)
+        .map_err(|error| TuningError::BackupInvalid(format!("finish {label} CSV: {error}")))
 }
 
 pub fn parse_rsc_csv(bytes: &[u8]) -> Result<Vec<RscRow>> {
-    let rows = parse_csv::<RscRow>(bytes, 64, "RSC")?;
+    let rows = parse_csv::<RscRow>(bytes, MAX_RSC_ROWS, "RSC")?;
     if rows.is_empty() || rows.iter().any(|row| row.name.trim().is_empty()) {
         return invalid("RSC CSV contains an invalid row");
     }
@@ -599,16 +757,19 @@ fn parse_csv<T: for<'de> Deserialize<'de>>(
     Ok(rows)
 }
 
-fn deserialize_legacy_bool<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<bool, D::Error> {
-    let value = String::deserialize(deserializer)?;
-    match value.as_str() {
-        "True" => Ok(true),
-        "False" => Ok(false),
-        _ => Err(serde::de::Error::custom(
-            "boolean must be exactly True or False",
-        )),
+mod legacy_bool {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(value: &bool, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(if *value { "True" } else { "False" })
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "True" => Ok(true),
+            "False" => Ok(false),
+            _ => Err(D::Error::custom("boolean must be exactly True or False")),
+        }
     }
 }
 
@@ -656,6 +817,21 @@ mod tests {
     }
 
     #[test]
+    fn nic_writer_keeps_a_setting_without_display_text() {
+        let mut plain = nic("*EEE", "1");
+        plain.display_value.clear();
+        let csv = write_nic_csv([plain]).unwrap();
+        assert_eq!(csv.skipped, 0);
+        let rows = parse_nic_csv(&csv.bytes).unwrap();
+        assert_eq!(
+            (
+                rows[0].registry_keyword.as_str(),
+                rows[0].registry_value.as_str()
+            ),
+            ("*EEE", "1")
+        );
+    }
+    #[test]
     fn nic_writer_skips_rows_the_validator_rejects() {
         let unset = nic("NetworkAddress", "");
         assert!(!unset.is_restorable());
@@ -670,6 +846,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_type_name_in_an_old_backup_is_no_registry_value() {
+        assert!(nic("*EEE", "1").has_registry_value());
+        assert!(!nic("*EEE", "System.String[]").has_registry_value());
+        assert!(!nic("", "1").has_registry_value());
+        // The rest of such a backup stays usable.
+        assert!(nic("*EEE", "System.String[]").is_restorable());
+    }
     #[test]
     fn nic_writer_caps_rows_at_the_validator_limit() {
         let rows = (0..MAX_NIC_ROWS + 3).map(|index| nic(&format!("K{index}"), "1"));
@@ -686,19 +870,97 @@ mod tests {
             RegistryValue::String("1".into()),
             RegistryValue::String("a\\b\"c".into()),
         ] {
-            let text = render_registry_export(&[(QOS, vec![("Do not use NLA", value.clone())])]);
+            let text =
+                render_registry_export(&[(QOS, vec![("Do not use NLA", value.clone())])]).unwrap();
             let parsed = parse_tcpip_qos_backup(text.as_bytes()).unwrap();
             assert_eq!(parsed.values().next().unwrap()["Do not use NLA"], value);
         }
         let text = render_registry_export(&[(
             "SYSTEM\\CurrentControlSet\\Services\\AFD\\Parameters",
             vec![("FastSendDatagramThreshold", RegistryValue::Dword(0x5dc))],
-        )]);
+        )])
+        .unwrap();
+        let broken = RegistryValue::String("1\n".into());
+        assert!(render_registry_export(&[(QOS, vec![("Do not use NLA", broken)])]).is_err());
         let parsed = parse_registry_backup(text.as_bytes(), false).unwrap();
         assert_eq!(
             parsed.values().next().unwrap()["FastSendDatagramThreshold"],
             RegistryValue::Dword(0x5dc)
         );
+    }
+
+    #[test]
+    fn rsc_rows_round_trip_and_match_the_legacy_format() {
+        let row = RscRow {
+            name: "Ethernet".into(),
+            ipv4_enabled: true,
+            ipv6_enabled: false,
+        };
+        let legacy =
+            b"\"Name\",\"IPv4Enabled\",\"IPv6Enabled\"\r\n\"Ethernet\",\"True\",\"False\"\r\n";
+        assert_eq!(parse_rsc_csv(legacy).unwrap(), std::slice::from_ref(&row));
+        let written = write_rsc_csv(std::slice::from_ref(&row)).unwrap();
+        assert_eq!(parse_rsc_csv(&written).unwrap(), std::slice::from_ref(&row));
+        assert_eq!(row.changes_from(true, false), [(false, false); 2]);
+        assert_eq!(
+            row.changes_from(false, true),
+            [(true, false), (false, true)]
+        );
+        assert!(write_rsc_csv(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn registry_values_round_trip_as_a_list() {
+        let values = ["1".to_owned(), "2".to_owned()];
+        assert_eq!(join_registry_values(&values), "1;2");
+        assert_eq!(split_registry_values("1;2"), values);
+        assert_eq!(split_registry_values("0"), ["0"]);
+    }
+
+    #[test]
+    fn written_policies_read_back_unchanged() {
+        let policies = [
+            QosPolicySpec::app(
+                "NETWORK_LANTERN_QOS_APP_0".into(),
+                "C:\\R & D\\it's <a> _x0041_.exe".into(),
+                46,
+            ),
+            QosPolicySpec::port("NDS_QOS_PORT_1".into(), "TCP".into(), 1, 0),
+        ];
+        let written = write_qos_clixml(&policies);
+        assert_eq!(parse_qos_clixml(written.as_bytes()).unwrap(), policies);
+    }
+
+    fn app_policy(path: &str) -> Vec<u8> {
+        policy(&format!(
+            r#"<S N="Name">NETWORK_LANTERN_QOS_APP_0</S><S N="Type">App</S><S N="AppPath">{path}</S><U32 N="Dscp">46</U32>"#
+        ))
+    }
+
+    fn app_path(bytes: &[u8]) -> String {
+        match parse_qos_clixml(bytes).unwrap().remove(0) {
+            QosPolicySpec::App { app_path, .. } => app_path,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn application_paths_survive_xml_and_clixml_escapes() {
+        let entities = app_policy("C:\\R &amp; D\\it&apos;s &#x41;.exe");
+        assert_eq!(app_path(&entities), "C:\\R & D\\it's A.exe");
+        let clixml = app_policy("C:\\Games\\game_x005F_x64.exe");
+        assert_eq!(app_path(&clixml), "C:\\Games\\game_x64.exe");
+        assert!(parse_qos_clixml(&app_policy("C:\\a&nbsp;b.exe")).is_err());
+    }
+
+    #[test]
+    fn oversized_start_tags_are_refused() {
+        let attributes = (0..1000)
+            .map(|i| format!(" a{i}=\"1\""))
+            .collect::<String>();
+        let fields = format!("<S N=\"Name\"{attributes}>NETWORK_LANTERN_QOS_PORT_1</S>");
+        let error = parse_qos_clixml(&policy(&fields)).unwrap_err().to_string();
+        assert!(error.contains("too long"), "{error}");
     }
 
     #[test]

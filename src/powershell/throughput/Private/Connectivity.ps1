@@ -49,18 +49,49 @@ function Test-Iperf3TcpConnection {
     [int]$Port,
     [ValidateRange(1, 300000)]
     [int]$TimeoutMs = 10000,
-    [scriptblock]$ConnectAsync
+    [scriptblock]$ConnectAsync,
+    [ValidateSet('Auto', 'IPv4', 'IPv6')]
+    [string]$IpVersion = 'Auto'
   )
-  $client = New-Object System.Net.Sockets.TcpClient
+  $family = $null
+  if ($IpVersion -eq 'IPv4') { $family = [System.Net.Sockets.AddressFamily]::InterNetwork }
+  elseif ($IpVersion -eq 'IPv6') { $family = [System.Net.Sockets.AddressFamily]::InterNetworkV6 }
+  $client = $null
   try {
-    $task = if ($ConnectAsync) {
-      & $ConnectAsync $client $ComputerName $Port
+    $targets = @($ComputerName)
+    if ($null -ne $family) {
+      # A forced family must not depend on which one the OS prefers, so connect only to its addresses.
+      $lookup = [System.Net.Dns]::GetHostAddressesAsync($ComputerName.Trim('[', ']'))
+      if (-not $lookup.Wait($TimeoutMs)) { throw "Name lookup did not finish within ${TimeoutMs}ms." }
+      $targets = @($lookup.Result |
+          ForEach-Object { if ($_.IsIPv4MappedToIPv6) { $_.MapToIPv4() } else { $_ } } |
+          Where-Object { $_.AddressFamily -eq $family })
+      if ($targets.Count -eq 0) { throw "No $IpVersion address found." }
     }
-    else {
-      $client.ConnectAsync($ComputerName, $Port)
+    $connected = $false
+    $connectError = $null
+    $connectWait = [System.Diagnostics.Stopwatch]::StartNew()
+    foreach ($address in $targets) {
+      if ($client) { $client.Dispose() }
+      $client = if ($null -ne $family) { [System.Net.Sockets.TcpClient]::new($family) } else { [System.Net.Sockets.TcpClient]::new() }
+      $connectError = $null
+      try {
+        $task = if ($ConnectAsync) {
+          & $ConnectAsync $client $address $Port
+        }
+        else {
+          $client.ConnectAsync($address, $Port)
+        }
+        $connected = [bool]$task.Wait([math]::Max($TimeoutMs - [int]$connectWait.ElapsedMilliseconds, 1))
+        if ($task.IsFaulted) { $null = $task.Exception }
+      }
+      catch {
+        $connected = $false
+        $connectError = $_
+      }
+      if ($connected -and $client.Connected) { break }
     }
-    $connected = [bool]$task.Wait($TimeoutMs)
-    if ($task.IsFaulted) { $null = $task.Exception }
+    if ($connectError) { throw $connectError }
     $remoteAddress = $ComputerName
     $remoteAddressFamily = $null
     if ($connected -and $client.Connected -and $client.Client.RemoteEndPoint -is [System.Net.IPEndPoint]) {
@@ -137,7 +168,7 @@ else {
     # remain explicitly unverified.
     $native = Invoke-Iperf3NativeProcess -FilePath $pwshPath `
       -Arguments @('-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', $encodedCommand) `
-      -TimeoutMs $TimeoutMs -TerminationGracePeriodMs 500 -StreamDrainTimeoutMs 250
+      -TimeoutMs $TimeoutMs -TerminationGracePeriodMs 2000 -StreamDrainTimeoutMs 250
     if ($native.Cancelled) {
       throw (New-Iperf3CancellationException -NativeProcess $native -RunId $native.CancellationRunId)
     }
@@ -180,9 +211,11 @@ function Test-TcpPortAndTrace {
     [ValidateRange(1000, 300000)]
     [int]$TimeoutMs = 10000,
     [ValidateRange(1, 300000)]
-    [int]$TraceTimeoutMs = 10000
+    [int]$TraceTimeoutMs = 10000,
+    [ValidateSet('Auto', 'IPv4', 'IPv6')]
+    [string]$IpVersion = 'Auto'
   )
-  $tcp = Test-Iperf3TcpConnection -ComputerName $ComputerName -Port $Port -TimeoutMs $TimeoutMs
+  $tcp = Test-Iperf3TcpConnection -ComputerName $ComputerName -Port $Port -TimeoutMs $TimeoutMs -IpVersion $IpVersion
   $trace = $null
   if ($IsWindows -and $tcp.TcpTestSucceeded) {
     $trace = Invoke-Iperf3TraceRoute -ComputerName $ComputerName -Hops $Hops -TimeoutMs $TraceTimeoutMs
@@ -285,6 +318,7 @@ function Get-TestSuiteConnectivity {
     [int]$ConnectTimeoutMs = 10000
   )
   $stack = 'None'
+  $pingStack = 'None'
   if ($SkipReachabilityCheck) {
     Write-Verbose "Reachability check skipped (-SkipReachabilityCheck); proceeding with TCP port check only."
   }
@@ -293,12 +327,14 @@ function Get-TestSuiteConnectivity {
     if ($stack -eq 'None') {
       throw "ICMP reachability to '$Target' failed; aborting. Use -SkipReachabilityCheck to proceed when only TCP is reachable."
     }
+    $pingStack = $stack
   }
-  $net = Test-TcpPortAndTrace -ComputerName $Target -Port $Port -Hops $script:DefaultTraceHops -TimeoutMs $ConnectTimeoutMs
+  $net = Test-TcpPortAndTrace -ComputerName $Target -Port $Port -Hops $script:DefaultTraceHops -TimeoutMs $ConnectTimeoutMs -IpVersion $IpVersion
   if (-not $net -or -not $net.Tcp -or -not $net.Tcp.TcpTestSucceeded) {
     throw "TCP port $Port on '$Target' not reachable. Verify the iperf3 server is running (iperf3 -s -p $Port) and the port is not blocked by a firewall."
   }
-  if ($stack -eq 'None') {
+  # In Auto mode ping may answer over IPv4 while the server listens only on IPv6.
+  if ($stack -eq 'None' -or $IpVersion -eq 'Auto') {
     $stack = Get-Iperf3StackFromTcpResult -Tcp $net.Tcp
     if ($IpVersion -in @('IPv4', 'IPv6') -and $stack -ne $IpVersion) {
       throw "IpVersion $IpVersion was requested, but the TCP connection to '$Target' used $stack. Use -IpVersion $stack or Auto, or a target address of the requested family."
@@ -306,8 +342,13 @@ function Get-TestSuiteConnectivity {
     Write-Verbose "Using stack $stack from TCP connection."
   }
   $mtuFails = @()
-  if (-not $DisableMtuProbe) {
+  $mtuProbed = $false
+  if (-not $DisableMtuProbe -and $pingStack -notin @('None', $stack)) {
+    Write-Warning "MTU probe skipped: '$Target' answered ping over $pingStack, but the server is reached over $stack."
+  }
+  elseif (-not $DisableMtuProbe) {
+    $mtuProbed = $true
     $mtuFails = Test-MtuPayload -ComputerName $Target -Stack $stack -Sizes $MtuSizes
   }
-  return [pscustomobject]@{ Stack = $stack; Net = $net; MtuFails = $mtuFails }
+  return [pscustomobject]@{ Stack = $stack; Net = $net; MtuFails = $mtuFails; MtuProbed = $mtuProbed }
 }

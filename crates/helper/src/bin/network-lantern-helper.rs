@@ -1,7 +1,9 @@
 fn main() {
     if let Err(error) = dispatch() {
         eprintln!("{error}");
-        std::process::exit(1);
+        // The app that asked for the elevated installation reads the reason from this code.
+        let code = if cfg!(windows) { error.exit_code() } else { 1 };
+        std::process::exit(code.into());
     }
 }
 

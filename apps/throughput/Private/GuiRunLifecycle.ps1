@@ -319,6 +319,9 @@ function Update-LogAndStateFromJob {
   )
   if (-not $Job) { return $false }
 
+  # Read the state before draining: a job that finishes during the drain is handled on the next
+  # tick, so its last output is not removed unread.
+  $jobState = [string]$Job.State
   $output = Receive-RunJobLifecycleOutput -Job $Job
   if ($output) {
     foreach ($item in @($output)) {
@@ -354,13 +357,13 @@ function Update-LogAndStateFromJob {
     $LogBox.ScrollToCaret()
   }
 
-  if ($Job.State -eq 'Completed' -or $Job.State -eq 'Failed') {
+  if ($jobState -eq 'Completed' -or $jobState -eq 'Failed') {
     if (@($script:DeferredRunJobs).Count -eq 0) { $Timer.Stop() }
     Update-UiBusyState -Form $Form -Busy $false
     $ProgressBar.Value = 100
     $elapsed = if ($script:RunStartTime) { [int]([datetime]::UtcNow - $script:RunStartTime).TotalSeconds } else { 0 }
     $failureMessage = $null
-    if ($Job.State -eq 'Failed') {
+    if ($jobState -eq 'Failed') {
       $failureMessage = Get-RunJobFailureMessage -Job $Job
       if ($failureMessage -and -not $LogBox.Text.Contains($failureMessage)) {
         $LogBox.AppendText("ERROR: $failureMessage`r`n")
@@ -394,7 +397,7 @@ function Update-LogAndStateFromJob {
       $StatusLabel.Text = "Done: $($script:LastRunSummary.Status) (${elapsed}s)"
     }
     else {
-      $StatusLabel.Text = "Done: $($Job.State) (${elapsed}s)"
+      $StatusLabel.Text = "Done: $jobState (${elapsed}s)"
     }
     Remove-Job -Job $Job -Force -ErrorAction SilentlyContinue
     if ($script:RunJob -eq $Job) {
@@ -408,7 +411,7 @@ function Update-LogAndStateFromJob {
     return $true
   }
 
-  if ($Job.State -eq 'Stopped') {
+  if ($jobState -eq 'Stopped') {
     if (@($script:DeferredRunJobs).Count -eq 0) { $Timer.Stop() }
     Update-UiBusyState -Form $Form -Busy $false
     $StatusLabel.Text = 'Cancelled; iperf3 cleanup unverified'

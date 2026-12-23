@@ -1,7 +1,7 @@
 //! Bounded report pages for the desktop and `runs show --offset/--limit`.
 use super::{
     csv_file::read_csv_page,
-    normalize::{NormalizedReport, field, read, supported_record_version},
+    normalize::{NormalizedReport, field, has_separate_measurements, read},
 };
 use lantern_contracts::{Error, Result};
 use lantern_platform::{REPORT_LIMIT, read_json};
@@ -72,11 +72,7 @@ pub fn read_page(path: &Path, offset: usize, limit: usize) -> Result<Value> {
     }
     let mut report = read(path)?;
     let original = std::mem::replace(&mut report.data, Value::Null);
-    let native = original
-        .get("schema_version")
-        .is_some_and(supported_record_version)
-        && original.get("run_id").is_some_and(Value::is_string)
-        && path.file_name().is_some_and(|n| n == "summary.json");
+    let native = has_separate_measurements(&original, path);
     let mut rows = Vec::new();
     let mut bytes = 0usize;
     let total = if native {
@@ -186,6 +182,20 @@ mod tests {
         let missing = read_page(&path, 1, 1).unwrap();
         assert!(missing["rows"][0]["error"].is_object());
         assert_eq!(missing["has_more"], false);
+    }
+    #[test]
+    fn an_interrupted_run_can_be_read_from_its_directory() {
+        let dir =
+            tempfile::tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        for index in [2, 1] {
+            let name = format!("measurement-{index:08}.json");
+            atomic_json(&dir.path().join(name), &json!({"n":index}), REPORT_LIMIT).unwrap();
+        }
+        let page = read_page(dir.path(), 0, 20).unwrap();
+        assert_eq!(page["metadata"]["status"], "Incomplete");
+        assert_eq!(page["rows"], json!([{"n":1},{"n":2}]));
+        std::fs::write(dir.path().join("summary.json"), "{}").unwrap();
+        assert!(read_page(dir.path(), 0, 20).is_err());
     }
     #[test]
     fn pagination_bounded() {

@@ -218,6 +218,53 @@ function Test-NetworkTuningRegistryBackupFile {
   return [pscustomobject]@{ IsApproved = $true; Message = '' }
 }
 
+function Get-NetworkTuningRegistryBackupLines {
+  [CmdletBinding()]
+  [OutputType([string[]])]
+  param(
+    [Parameter(Mandatory)]
+    [string]$RegistryPath
+  )
+
+  $contract = Get-NetworkTuningRegistryBackupContractForPath -RegistryPath $RegistryPath
+  if ($null -eq $contract) {
+    throw "Registry path is not part of the approved backup contract: $RegistryPath"
+  }
+
+  $lines = [System.Collections.Generic.List[string]]::new()
+  $lines.Add('Windows Registry Editor Version 5.00') | Out-Null
+  $lines.Add('') | Out-Null
+
+  foreach ($section in $contract.Sections) {
+    $lines.Add(("[{0}]" -f $section.RegPath)) | Out-Null
+    $registryKey = $null
+    if (Test-Path -LiteralPath $section.RegistryPath) {
+      $registryKey = Get-Item -LiteralPath $section.RegistryPath -ErrorAction Stop
+    }
+
+    foreach ($valueName in $section.Values.Keys) {
+      $serializedValue = '-'
+      if ($null -ne $registryKey -and $valueName -in @($registryKey.GetValueNames())) {
+        $expectedType = [string]$section.Values[$valueName]
+        $actualKind = [string]$registryKey.GetValueKind($valueName)
+        $value = $registryKey.GetValue($valueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($expectedType -eq 'DWord' -and $actualKind -eq 'DWord') {
+          $unsignedValue = [uint32]([int64]$value -band 0xffffffffL)
+          $serializedValue = 'dword:{0:x8}' -f $unsignedValue
+        } elseif ($expectedType -eq 'String' -and $actualKind -eq 'String') {
+          $serializedValue = ConvertTo-NetworkTuningRegStringData -Value ([string]$value)
+        } else {
+          throw "Registry value '$valueName' has unsupported type '$actualKind'."
+        }
+      }
+      $lines.Add(('"{0}"={1}' -f $valueName, $serializedValue)) | Out-Null
+    }
+    $lines.Add('') | Out-Null
+  }
+
+  return $lines.ToArray()
+}
+
 function Export-NetworkTuningRegistryKey {
   [CmdletBinding()]
   [OutputType([bool])]
@@ -226,7 +273,11 @@ function Export-NetworkTuningRegistryKey {
     [string]$RegistryPath,
 
     [Parameter(Mandatory)]
-    [string]$OutFile
+    [string]$OutFile,
+
+    # Lines read earlier by Get-NetworkTuningRegistryBackupLines; read now when omitted.
+    [Parameter()]
+    [string[]]$Lines
   )
 
   try {
@@ -235,43 +286,16 @@ function Export-NetworkTuningRegistryKey {
       throw "Registry path is not part of the approved backup contract: $RegistryPath"
     }
 
-    $outDir = Split-Path -LiteralPath $OutFile -Parent
+    $outDir = [System.IO.Path]::GetDirectoryName($OutFile)
     if ($outDir -and -not (Test-Path -LiteralPath $outDir)) {
       [System.IO.Directory]::CreateDirectory($outDir) | Out-Null
     }
 
-    $lines = [System.Collections.Generic.List[string]]::new()
-    $lines.Add('Windows Registry Editor Version 5.00') | Out-Null
-    $lines.Add('') | Out-Null
-
-    foreach ($section in $contract.Sections) {
-      $lines.Add(("[{0}]" -f $section.RegPath)) | Out-Null
-      $registryKey = $null
-      if (Test-Path -LiteralPath $section.RegistryPath) {
-        $registryKey = Get-Item -LiteralPath $section.RegistryPath -ErrorAction Stop
-      }
-
-      foreach ($valueName in $section.Values.Keys) {
-        $serializedValue = '-'
-        if ($null -ne $registryKey -and $valueName -in @($registryKey.GetValueNames())) {
-          $expectedType = [string]$section.Values[$valueName]
-          $actualKind = [string]$registryKey.GetValueKind($valueName)
-          $value = $registryKey.GetValue($valueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-          if ($expectedType -eq 'DWord' -and $actualKind -eq 'DWord') {
-            $unsignedValue = [uint32]([int64]$value -band 0xffffffffL)
-            $serializedValue = 'dword:{0:x8}' -f $unsignedValue
-          } elseif ($expectedType -eq 'String' -and $actualKind -eq 'String') {
-            $serializedValue = ConvertTo-NetworkTuningRegStringData -Value ([string]$value)
-          } else {
-            throw "Registry value '$valueName' has unsupported type '$actualKind'."
-          }
-        }
-        $lines.Add(('"{0}"={1}' -f $valueName, $serializedValue)) | Out-Null
-      }
-      $lines.Add('') | Out-Null
+    if ($null -eq $Lines) {
+      $Lines = Get-NetworkTuningRegistryBackupLines -RegistryPath $RegistryPath
     }
 
-    Set-Content -LiteralPath $OutFile -Value $lines -Encoding Unicode
+    Set-Content -LiteralPath $OutFile -Value $Lines -Encoding Unicode
     $validation = Test-NetworkTuningRegistryBackupFile -InFile $OutFile -ContractName $contract.Name
     if (-not $validation.IsApproved) {
       throw $validation.Message

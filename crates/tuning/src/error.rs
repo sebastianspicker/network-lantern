@@ -54,10 +54,11 @@ impl TuningError {
     pub(crate) fn restore_recovery(
         source: TuningError,
         recovery_backup: PathBuf,
-        rollback: Result<()>,
+        rollback: Result<Vec<String>>,
     ) -> Self {
         let rollback_status = match rollback {
-            Ok(()) => "rollback completed successfully".into(),
+            Ok(gaps) if gaps.is_empty() => "rollback completed successfully".into(),
+            Ok(gaps) => format!("rollback completed, except: {}", gaps.join("; ")),
             Err(error) => format!("rollback failed: {error}"),
         };
         Self::RestoreRecovery {
@@ -67,11 +68,13 @@ impl TuningError {
         }
     }
 
-    /// Annotates a failed Apply with the outcome of restoring its backup.
+    /// Annotates a failed Apply with the outcome of restoring its backup. `rollback`
+    /// holds what a completed rollback could not bring back.
     #[cfg(any(windows, test))]
-    pub(crate) fn apply_rollback(source: TuningError, rollback: Result<()>) -> Self {
+    pub(crate) fn apply_rollback(source: TuningError, rollback: Result<Vec<String>>) -> Self {
         let rollback_status = match rollback {
-            Ok(()) => "rolled back from backup".into(),
+            Ok(gaps) if gaps.is_empty() => "rolled back from backup".into(),
+            Ok(gaps) => format!("rolled back from backup, except: {}", gaps.join("; ")),
             Err(error) => format!("rollback also failed: {error}"),
         };
         Self::ApplyRollback {
@@ -107,7 +110,7 @@ mod tests {
     #[test]
     fn apply_rollback_error_keeps_the_original_error_and_rollback_outcome() {
         let failed = || TuningError::BackupInvalid("power plan missing".into());
-        let ok = TuningError::apply_rollback(failed(), Ok(())).to_string();
+        let ok = TuningError::apply_rollback(failed(), Ok(Vec::new())).to_string();
         assert!(ok.ends_with("power plan missing; rolled back from backup"));
         let error = TuningError::apply_rollback(failed(), Err(TuningError::Cancelled));
         assert!(
@@ -122,10 +125,16 @@ mod tests {
         let error = TuningError::restore_recovery(
             TuningError::Cancelled,
             PathBuf::from(r"C:\ProgramData\NetworkLantern-quarantine-test"),
-            Ok(()),
+            Ok(Vec::new()),
         );
         let message = error.to_string();
         assert!(message.contains("recovery backup retained"));
         assert!(message.contains("rollback completed successfully"));
+        let partial = TuningError::restore_recovery(
+            TuningError::Cancelled,
+            PathBuf::from("quarantine"),
+            Ok(vec!["RSC on Ethernet".into()]),
+        );
+        assert!(partial.to_string().ends_with("except: RSC on Ethernet"));
     }
 }

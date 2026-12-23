@@ -34,6 +34,8 @@ pub mod exit {
     pub const CANCELLED: u8 = 130;
     /// SIGTERM on Unix.
     pub const TERMINATED: u8 = 143;
+    /// SIGHUP on Unix, for example a closed terminal.
+    pub const HANGUP: u8 = 129;
 
     /// The throughput status for a failure category.
     pub fn throughput(category: ErrorCategory) -> u8 {
@@ -48,7 +50,7 @@ pub mod exit {
         }
     }
     pub fn is_interrupted(code: u8) -> bool {
-        matches!(code, CANCELLED | TERMINATED)
+        matches!(code, CANCELLED | TERMINATED | HANGUP)
     }
     /// Maps a throughput-table status to the process status of the executed capability.
     pub fn for_capability(throughput: bool, code: u8) -> u8 {

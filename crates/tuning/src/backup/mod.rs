@@ -11,8 +11,9 @@ pub(crate) mod trusted_io;
 pub(crate) use artifacts::QosPolicySpec;
 #[cfg(windows)]
 pub(crate) use artifacts::{
-    MAX_NIC_ROWS, NicAdvancedRow, RegistryBackup, RegistryValue, RscRow, render_registry_export,
-    write_nic_csv,
+    MAX_NIC_ROWS, MAX_RSC_ROWS, NicAdvancedRow, RegistryBackup, RegistryValue, RscRow,
+    join_registry_values, render_registry_export, split_registry_values, write_nic_csv,
+    write_qos_clixml, write_rsc_csv,
 };
 pub(crate) use artifacts::{
     parse_nic_csv, parse_qos_clixml, parse_registry_backup, parse_rsc_csv, parse_tcpip_qos_backup,
@@ -48,7 +49,7 @@ impl BackupBundle {
 pub fn validate_backup_bundle(folder: &Path) -> Result<BackupBundle> {
     validate_folder(folder)?;
     let directory = trusted_io::TrustedDirectory::open(folder, "open backup directory")?;
-    let manifest_path = folder.join("backup_manifest.json");
+    let manifest_path = folder.join(MANIFEST_NAME);
     crate::native::validate_backup_acl(&manifest_path)?;
     let bytes = trusted_io::read_bounded(
         &manifest_path,
@@ -57,14 +58,6 @@ pub fn validate_backup_bundle(folder: &Path) -> Result<BackupBundle> {
         Some(&directory),
     )?;
     let manifest = parse_manifest_bounded(&bytes)?;
-    // Schema 4 is what the legacy engine writes when it backs up TcpipQos; the
-    // per-artifact digests and parsers below still apply to it.
-    if manifest.schema_version > 4 {
-        return Err(TuningError::BackupIncompatible(format!(
-            "schema {} is newer than supported schema 4",
-            manifest.schema_version
-        )));
-    }
     if !matches!(
         manifest.tool_name.as_str(),
         "network-lantern" | "network-diagnostics-suite"
@@ -121,6 +114,32 @@ pub fn validate_backup_bundle(folder: &Path) -> Result<BackupBundle> {
         manifest,
         artifacts,
     })
+}
+
+const MANIFEST_NAME: &str = "backup_manifest.json";
+
+/// Refuses a backup folder that holds anything besides the backup itself. Replacing or
+/// removing the folder would delete those files too.
+#[cfg(any(windows, test))]
+pub(crate) fn reject_foreign_files(folder: &Path, bundle: &BackupBundle) -> Result<()> {
+    let expected = bundle.manifest.expected_artifacts();
+    let entries =
+        fs::read_dir(folder).map_err(|source| TuningError::io("list backup folder", source))?;
+    for entry in entries {
+        let name = entry
+            .map_err(|source| TuningError::io("list backup folder", source))?
+            .file_name();
+        let known = std::iter::once(MANIFEST_NAME)
+            .chain(expected.iter().map(|kind| kind.file_name()))
+            .any(|known| name.eq_ignore_ascii_case(known));
+        if !known {
+            return Err(TuningError::BackupInvalid(format!(
+                "{} is not part of the backup and would be deleted with it; move it out of the backup folder",
+                folder.join(name).display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn authorize_artifact(kind: ArtifactKind, bytes: &[u8]) -> Result<()> {
@@ -231,6 +250,7 @@ mod tests {
                 artifacts::RegistryValue::String("1".into()),
             )],
         )])
+        .unwrap()
         .into_bytes();
         let manifest = format!(
             r#"{{"SchemaVersion":4,"ToolName":"network-lantern","Components":{{"SystemProfile":false,"AfdParameters":false,"TcpipQos":true,"QosPolicies":false,"NicAdvanced":false,"NicRsc":false,"PowerPlan":true}},"ArtifactDigests":{{"Tcpip_QoS.reg":"{}","powerplan.txt":"{}"}}}}"#,
@@ -248,5 +268,10 @@ mod tests {
         let bundle = validate_backup_bundle(&folder).unwrap();
         assert_eq!(bundle.manifest().schema_version, 4);
         assert!(bundle.artifact(ArtifactKind::TcpipQos).is_some());
+
+        reject_foreign_files(&folder, &bundle).unwrap();
+        fs::write(folder.join("notes.txt"), "mine").unwrap();
+        let error = reject_foreign_files(&folder, &bundle).unwrap_err();
+        assert!(error.to_string().contains("notes.txt"));
     }
 }

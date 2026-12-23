@@ -33,7 +33,7 @@ function Add-PrerequisiteCheck {
 $powerShellReady = $PSVersionTable.PSVersion.Major -ge 7
 Add-PrerequisiteCheck -Name 'PowerShell 7+' -Available $powerShellReady -Detail $PSVersionTable.PSVersion.ToString()
 
-foreach ($commandName in @('git', 'bash', 'shellcheck')) {
+foreach ($commandName in @('git', 'bash', 'make', 'shellcheck')) {
   $command = Get-Command -Name $commandName -ErrorAction SilentlyContinue
   $detail = if ($command) { $command.Source } else { 'not found on PATH' }
   Add-PrerequisiteCheck -Name $commandName -Available ([bool]$command) -Detail $detail
@@ -41,9 +41,9 @@ foreach ($commandName in @('git', 'bash', 'shellcheck')) {
 
 $node = Get-Command -Name node -ErrorAction SilentlyContinue
 $nodeVersion = if ($node) { & $node.Source --version } else { '' }
-$nodeReady = $node -and $LASTEXITCODE -eq 0 -and $nodeVersion -match '^v(\d+)\.' -and [int]$Matches[1] -ge 22
+$nodeReady = $node -and $LASTEXITCODE -eq 0 -and $nodeVersion -match '^v(\d+\.\d+)\.' -and [version]$Matches[1] -ge [version]'22.12'
 $nodeDetail = if ($nodeVersion) { [string]$nodeVersion } else { 'not found on PATH' }
-Add-PrerequisiteCheck -Name 'Node.js 22+ (development only)' -Available ([bool]$nodeReady) -Detail $nodeDetail
+Add-PrerequisiteCheck -Name 'Node.js 22.12+ (development only)' -Available ([bool]$nodeReady) -Detail $nodeDetail
 
 $rustup = Get-Command -Name rustup -ErrorAction SilentlyContinue
 $toolchains = if ($rustup) { @(& $rustup.Source toolchain list) } else { @() }

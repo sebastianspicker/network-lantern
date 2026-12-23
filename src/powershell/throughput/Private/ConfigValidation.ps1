@@ -194,12 +194,13 @@ function ConvertTo-Iperf3KnownValue {
     'IpVersion' {
       $v = [string]$Value
       if ($v -notin @('Auto', 'IPv4', 'IPv6')) { throw "Invalid IpVersion '$v'." }
-      return $v
+      # Canonical casing: the GUI selects list entries case-sensitively.
+      return (@('Auto', 'IPv4', 'IPv6') -eq $v)[0]
     }
     'Protocol' {
       $v = [string]$Value
       if ($v -notin @('TCP', 'UDP', 'Both')) { throw "Invalid Protocol '$v'." }
-      return $v
+      return (@('TCP', 'UDP', 'Both') -eq $v)[0]
     }
     default { throw "Unknown parameter key '$Key'. Run Get-NetworkThroughputDefaultParameterSet to see valid parameter names." }
   }
@@ -220,7 +221,7 @@ function ConvertTo-Iperf3NormalizedParameterSet {
   foreach ($key in $InputParameters.Keys) {
     if ($key -notin $AllowedKeys) {
       $msg = "Unknown configuration key '$key' ignored."
-      if ($StrictConfiguration) { throw $msg }
+      if ($StrictConfiguration) { Write-Iperf3Error -Message $msg -ErrorId 'NetworkLantern.Throughput.InputValidation' -TargetObject $key }
       [void]$warnings.Add($msg)
       continue
     }
@@ -229,7 +230,7 @@ function ConvertTo-Iperf3NormalizedParameterSet {
     }
     catch {
       $msg = "Invalid value for key '$key': $($_.Exception.Message)"
-      if ($StrictConfiguration) { throw $msg }
+      if ($StrictConfiguration) { Write-Iperf3Error -Message $msg -ErrorId 'NetworkLantern.Throughput.InputValidation' -TargetObject $key }
       [void]$warnings.Add($msg)
     }
   }

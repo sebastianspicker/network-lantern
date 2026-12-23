@@ -5,7 +5,8 @@ function Get-NativeStageOutcome {
   #>
   param(
     [Parameter(Mandatory)][object]$Result,
-    [string]$TraceDestination
+    [string]$TraceDestination,
+    [string]$PingProtocol
   )
 
   if ($Result.TimedOut) {
@@ -15,6 +16,13 @@ function Get-NativeStageOutcome {
     return (Test-TraceReachedDestination -Raw $Result.Raw -Destination $TraceDestination)
   }
   if ($Result.ExitCode -eq 0) {
+    if ($PingProtocol) {
+      # Windows ping exits 0 for "Destination host unreachable", so require an echo reply (language-independent).
+      $replyPattern = if ($PingProtocol -eq 'IPv6') { '[=<]\s*\d+\s*\p{L}+' } else { 'TTL=\d+' }
+      if (@(@($Result.Raw) -match $replyPattern).Count -eq 0) {
+        return [pscustomobject]@{ Ok = $false; Reason = 'no echo reply in output' }
+      }
+    }
     return [pscustomobject]@{ Ok = $true; Reason = '' }
   }
   return [pscustomobject]@{ Ok = $false; Reason = "exit code $($Result.ExitCode)" }
@@ -59,7 +67,7 @@ function Invoke-HostDiagnostics {
     Write-Progress -Id $progressId -Activity $activity -Completed
   }
 
-  $pingOutcome = Get-NativeStageOutcome -Result $pingResult
+  $pingOutcome = Get-NativeStageOutcome -Result $pingResult -PingProtocol $proto
   # Native tracert/pathping exit with 0 even when the destination is unreachable, so judge by the parsed output.
   $trOutcome = Get-NativeStageOutcome -Result $trResult -TraceDestination $h
   $ppOutcome = if ($Settings.SkipPathping) { $null } else { Get-NativeStageOutcome -Result $ppResult -TraceDestination $h }

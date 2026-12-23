@@ -27,12 +27,11 @@ pub struct WorkflowPlan {
     pub warnings: Vec<String>,
 }
 
-/// Resolves ordered steps; `check_throughput` validates the resolved throughput section as a
+/// Resolves ordered steps from layers in ascending precedence; `check_throughput` validates the resolved throughput section as a
 /// strict capability layer so this module stays independent of request planning.
 pub(crate) fn plan(
     workflow: Workflow,
-    profile: &Value,
-    explicit: &Value,
+    layers: &[Value],
     strict: bool,
     check_throughput: impl Fn(&Value) -> Result<()>,
 ) -> Result<WorkflowPlan> {
@@ -51,7 +50,7 @@ pub(crate) fn plan(
     });
     let mut resolved = defaults.clone();
     let mut warnings = Vec::new();
-    for layer in [profile, explicit] {
+    for layer in layers {
         if layer.is_null() {
             continue;
         }
@@ -81,7 +80,7 @@ pub(crate) fn plan(
                 continue;
             }
             let translated = match canonical.as_str() {
-                "path" => crate::path_config::translate(values)?,
+                "path" => crate::path_config::translate(values, false)?,
                 "throughput" => crate::config::legacy_throughput(values)?,
                 _ => values.clone(),
             };
@@ -237,8 +236,7 @@ mod tests {
     ) -> Result<WorkflowPlan> {
         plan(
             workflow,
-            profile,
-            explicit,
+            &[profile.clone(), explicit.clone()],
             strict,
             crate::application::check_workflow_throughput,
         )

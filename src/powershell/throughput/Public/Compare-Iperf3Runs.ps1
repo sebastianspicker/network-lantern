@@ -11,6 +11,9 @@ function Compare-Iperf3Runs {
     [Parameter(Mandatory)]
     [string]$CurrentPath
   )
+  # .NET file APIs resolve a relative path against the process directory, not the PowerShell location.
+  $BaselinePath = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($BaselinePath)
+  $CurrentPath = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($CurrentPath)
   try { $baseline = Read-Iperf3BoundedTextFile -Path $BaselinePath -MaxBytes $script:Iperf3SummaryFileMaxBytes -ArtifactDescription 'Baseline summary file' | ConvertFrom-Json }
   catch {
     if ($_.Exception -is [System.IO.FileNotFoundException] -or $_.Exception -is [System.IO.DirectoryNotFoundException] -or

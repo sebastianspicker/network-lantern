@@ -12,8 +12,8 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 pub use native::{
-    clamp_to_descriptor_limit, measure_hops_scoped, native_access, ping, ping_scoped_with_ttl,
-    tcp_trace_probe_scoped, trace, trace_probe_scoped, trace_scoped, udp_trace_probe_scoped,
+    clamp_to_descriptor_limit, measure_hops_scoped, native_access, ping_scoped_with_ttl,
+    tcp_trace_probe_scoped, trace_probe_scoped, trace_scoped, udp_trace_probe_scoped,
 };
 
 /// How a TCP trace emits its probes on this host.
@@ -91,6 +91,19 @@ pub struct HopResult {
     pub address: Option<IpAddr>,
     pub reached_destination: bool,
     pub samples: Vec<Sample>,
+}
+
+impl HopResult {
+    /// Whether higher TTLs can only repeat this hop: the target answered, or a
+    /// router rejected the probe. A too-small MTU does not end the path.
+    pub fn ends_path(&self) -> bool {
+        self.reached_destination
+            || self.samples.iter().any(|sample| {
+                sample.status == SampleStatus::Unreachable
+                    && sample.hop.is_some()
+                    && sample.next_hop_mtu.is_none()
+            })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -200,16 +213,6 @@ pub fn validate_host(host: &str) -> Result<(), ProbeError> {
     }
 }
 
-pub async fn resolve_target(
-    host: &str,
-    family: AddressFamily,
-    cancellation: &CancellationToken,
-) -> Result<IpAddr, ProbeError> {
-    resolve_target_scoped(host, family, cancellation)
-        .await
-        .map(|address| address.ip())
-}
-
 pub async fn resolve_target_scoped(
     host: &str,
     family: AddressFamily,
@@ -228,15 +231,6 @@ pub async fn resolve_target_scoped(
             host: host.into(),
             family,
         })
-}
-
-pub async fn test_tcp(
-    target: IpAddr,
-    port: u16,
-    timeout: Duration,
-    cancellation: &CancellationToken,
-) -> Result<bool, ProbeError> {
-    test_tcp_scoped(SocketAddr::new(target, port), timeout, cancellation).await
 }
 
 pub async fn test_tcp_scoped(

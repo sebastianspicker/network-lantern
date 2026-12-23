@@ -18,7 +18,10 @@ const LanternPlanner = (() => {
     if (!protocol && host.endsWith('.')) return false;
     if (host.includes(':')) {
       if (protocol === 'IPv4') return false;
-      try { return new URL(`http://[${host}]/`).hostname.startsWith('['); } catch { return false; }
+      // Only address characters and a plain zone may reach the command; URL then checks the address itself.
+      const literal = /^([\da-f:.]+)(?:%[\w.-]+)?$/i.exec(host);
+      if (!literal) return false;
+      try { return Boolean(new URL(`http://[${literal[1]}]/`)); } catch { return false; }
     }
     if (/^[\d.]+$/.test(host)) {
       return protocol !== 'IPv6' && host.split('.').length === 4 && host.split('.').every((part) => integer(part, 0, 255));
@@ -48,6 +51,12 @@ const LanternPlanner = (() => {
       if (!integer(v.udp, 1, 65535)) errors['udp-port'] = 'Use a whole port number from 1 to 65535.';
     }
 
+    // The CLI rejects a budget below the planned count of the default matrix; it does not shorten the run.
+    const planned = workflow === 'Baseline' ? 1 : { TCP: 135, UDP: 1010, Both: 1145 }[v.throughputProtocol];
+    if (definition.throughput && !errors['max-tests'] && Number(v.maxTests) > 0 && Number(v.maxTests) < planned) {
+      errors['max-tests'] = `This plan has ${planned.toLocaleString('en-US')} tests and a lower limit rejects it. Use 0 or at least ${planned}.`;
+    }
+
     const settings = {};
     const commandWorkflow = workflow === 'WindowsTuning' ? 'windows-tuning' : workflow.toLowerCase();
     const steps = [];
@@ -59,7 +68,7 @@ const LanternPlanner = (() => {
       settings.throughput = { target: v.target, port: Number(v.port), protocol: v.throughputProtocol, maxTotalTests: Number(v.maxTests) };
       const protocol = v.throughputProtocol === 'Both' ? 'Both protocols' : `${v.throughputProtocol} protocol`;
       const sampleProtocol = v.throughputProtocol === 'UDP' ? 'UDP' : 'TCP';
-      steps.push({ title: workflow === 'Baseline' ? 'Plan one throughput sample' : 'Plan throughput tests', description: workflow === 'Baseline' ? `One ${sampleProtocol} transmit test. The workflow selects single-test mode.` : `${protocol} · default matrix. ${Number(v.maxTests) === 0 ? 'No test budget set.' : `Live runs limited to ${Number(v.maxTests).toLocaleString('en-US')} planned ${Number(v.maxTests) === 1 ? 'measurement' : 'measurements'}.`}` });
+      steps.push({ title: workflow === 'Baseline' ? 'Plan one throughput sample' : 'Plan throughput tests', description: workflow === 'Baseline' ? `One ${sampleProtocol} transmit test. The workflow selects single-test mode.` : `${protocol} · default matrix. ${Number(v.maxTests) === 0 ? 'No test budget set.' : `Test budget ${Number(v.maxTests).toLocaleString('en-US')}: a plan above it is rejected, not shortened.`}` });
     }
     if (definition.tuning) {
       settings.windowsTuning = { action: v.action, profile: v.profile, udpPorts: [Number(v.udp)] };

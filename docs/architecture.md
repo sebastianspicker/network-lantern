@@ -166,8 +166,8 @@ stable shared contract.
 5. Live execution validates prerequisites and connectivity, controls native
    processes, parses JSON output, applies thresholds, and writes result
    CSV/JSON, summary JSON, a Markdown report, and the run index. A private .NET
-   asynchronous reader concurrently drains native streams, retaining at most
-   1 MiB stdout and 64 KiB stderr. Overflow fails a measurement. After parsing
+   asynchronous reader concurrently drains native streams, retaining 1 MiB to
+   10 MiB of stdout, depending on duration and streams, and 64 KiB of stderr. Overflow fails a measurement. After parsing
    metrics, raw diagnostics retain at most 16 KiB of UTF-8 text; shortening
    diagnostics alone does not fail a measurement.
 6. Profile and run-index writes use sidecar locks and same-directory atomic
@@ -321,14 +321,14 @@ flowchart LR
 (TypeScript check and build, `cargo fmt`, Clippy with `-D warnings`, workspace
 tests, CLI, desktop and helper builds). `ci.yml` and `rust.yml` repeat those
 phases on GitHub (Ubuntu and Windows for the legacy gate; Ubuntu 22.04, Windows
-and both macOS architectures for Rust), but their jobs run only on manual
-dispatch or Dependabot pull requests. `security.yml` runs on every push and pull
+and both macOS architectures for Rust). Every pull request runs the Ubuntu jobs;
+the others run only on manual dispatch or Dependabot pull requests. `security.yml` runs on every push and pull
 request to `main` and weekly. `pages.yml` publishes `site/` only when started
 manually from `main`.
 
 There is no compile step for the legacy tools: adapters and modules run from the
 checkout, and the private throughput reader is compiled once per PowerShell
-process when loaded. Node.js 22+ is a development prerequisite for the desktop
+process when loaded. Node.js 22.12+ is a development prerequisite for the desktop
 frontend build and the private static planner tests.
 
 Where in the code: [scripts/ci-local.sh](../scripts/ci-local.sh),
@@ -657,7 +657,8 @@ Test-only WebDriver plugins sit behind the `e2e` feature, while production defau
 Tauri's custom protocol. Native window-close and application-exit requests cancel
 active measurements before exit; a five-second cleanup timeout leaves the window
 open with cancellation state visible, and new measurements and helper changes are
-rejected while shutdown is pending.
+rejected while shutdown is pending. Quit in the macOS app menu or Dock cannot be
+refused, so there the app waits up to the same five seconds and then ends.
 
 ## Legacy reference and archive trigger
 

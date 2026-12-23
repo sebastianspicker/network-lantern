@@ -29,11 +29,24 @@ fn parse_resolv_conf(text: &str) -> Vec<SocketAddr> {
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
             (fields.next()? == "nameserver")
-                .then(|| fields.next()?.parse::<IpAddr>().ok())
+                .then(|| nameserver(fields.next()?))
                 .flatten()
-                .map(|ip| SocketAddr::new(ip, 53))
         })
         .collect()
+}
+
+/// A nameserver address; link-local IPv6 servers carry a `%zone` that only the
+/// system resolver can turn into an interface index.
+#[cfg(any(unix, test))]
+fn nameserver(text: &str) -> Option<SocketAddr> {
+    use std::net::{Ipv6Addr, ToSocketAddrs};
+    if let Ok(address) = text.parse::<IpAddr>() {
+        return Some(SocketAddr::new(address, 53));
+    }
+    // Only a literal may reach the resolver, so this never sends a query.
+    let (address, _zone) = text.split_once('%')?;
+    address.parse::<Ipv6Addr>().ok()?;
+    (text, 53).to_socket_addrs().ok()?.next()
 }
 
 #[cfg(windows)]
@@ -69,7 +82,11 @@ fn windows_system_resolvers() -> Vec<SocketAddr> {
     resolvers
 }
 
-/// Try each resolver in order; a timeout or I/O error falls through to the next.
+/// Operation name of a query that a resolver answered with a failure code.
+const SERVER_FAILURE: &str = "DNS query";
+
+/// Try each resolver in order; a timeout, I/O error or failure answer falls
+/// through to the next.
 async fn query_any(
     name: String,
     query_type: u16,
@@ -86,7 +103,7 @@ async fn query_any(
         }
     }
     Err(last_error.unwrap_or_else(|| ProbeError::Io {
-        operation: "DNS query",
+        operation: "select DNS resolver",
         message: "no DNS resolver available".into(),
     }))
 }
@@ -98,9 +115,39 @@ pub(crate) async fn reverse_name(
     cancellation: &CancellationToken,
 ) -> Result<Option<String>, ProbeError> {
     let name = reverse_pointer(address);
-    query_any(name, 12, resolvers, timeout, cancellation)
-        .await
-        .map(|records| records.into_iter().next())
+    match query_any(name, 12, resolvers, timeout, cancellation).await {
+        Ok(records) => Ok(records.into_iter().next()),
+        // Reverse zones are often broken; that is a missing name, not a failed trace.
+        Err(ProbeError::Io {
+            operation: SERVER_FAILURE,
+            message,
+        }) => {
+            log::debug!("no reverse name for {address}: {message}");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether an address can be announced on the Internet and so can have an ASN.
+/// Private hops are not looked up, which also keeps them from being disclosed.
+pub(crate) fn may_have_asn(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            let [first, second, ..] = address.octets();
+            !(address.is_private()
+                || address.is_loopback()
+                || address.is_link_local()
+                || address.is_unspecified()
+                || (first == 100 && (64..128).contains(&second)))
+        }
+        IpAddr::V6(address) => {
+            !(address.is_loopback()
+                || address.is_unspecified()
+                || address.is_unique_local()
+                || address.is_unicast_link_local())
+        }
+    }
 }
 
 pub(crate) async fn lookup_asn(
@@ -223,8 +270,16 @@ fn parse_response(
     if bytes.len() < 12 || u16::from_be_bytes([bytes[0], bytes[1]]) != transaction {
         return Err(dns_parse("header or transaction mismatch"));
     }
-    if bytes[3] & 0x0f != 0 {
-        return Ok(Vec::new());
+    match bytes[3] & 0x0f {
+        0 => {}
+        // NXDOMAIN: the name has no records.
+        3 => return Ok(Vec::new()),
+        code => {
+            return Err(ProbeError::Io {
+                operation: SERVER_FAILURE,
+                message: format!("the resolver answered with failure code {code}"),
+            });
+        }
     }
     let questions = u16::from_be_bytes([bytes[4], bytes[5]]);
     let answers = u16::from_be_bytes([bytes[6], bytes[7]]);
@@ -361,6 +416,46 @@ mod tests {
                 "[2001:db8::2]:53".parse().unwrap()
             ]
         );
+    }
+    #[test]
+    fn resolv_conf_keeps_the_zone_of_link_local_nameservers() {
+        let resolvers = parse_resolv_conf("nameserver fe80::1%1\nnameserver bogus%1\n");
+        let [SocketAddr::V6(resolver)] = resolvers[..] else {
+            panic!("expected one IPv6 resolver, got {resolvers:?}");
+        };
+        assert_eq!(resolver.scope_id(), 1);
+        assert_eq!(resolver.port(), 53);
+    }
+    #[test]
+    fn private_hops_are_never_looked_up() {
+        for private in [
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "169.254.1.1",
+            "127.0.0.1",
+            "fe80::1",
+            "fd00::1",
+            "::1",
+        ] {
+            assert!(!may_have_asn(private.parse().unwrap()), "{private}");
+        }
+        for public in ["8.8.8.8", "100.128.0.1", "2001:4860:4860::8888"] {
+            assert!(may_have_asn(public.parse().unwrap()), "{public}");
+        }
+    }
+    #[test]
+    fn only_nxdomain_means_that_no_record_exists() {
+        let answer = |code: u8| {
+            let mut response = build_query(7, "example.invalid", 12).unwrap();
+            response[2] = 0x81;
+            response[3] = 0x80 | code;
+            parse_response(7, 12, &response)
+        };
+        assert!(answer(3).unwrap().is_empty());
+        assert!(answer(2).is_err(), "SERVFAIL");
+        assert!(answer(5).is_err(), "REFUSED");
     }
     #[test]
     fn parses_recorded_txt_fixture_and_ptr_names() {

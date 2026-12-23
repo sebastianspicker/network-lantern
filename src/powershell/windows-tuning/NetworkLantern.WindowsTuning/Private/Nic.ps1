@@ -24,6 +24,11 @@ function Resolve-NetworkTuningNicRegistryValue {
   $registryValues = @()
   if ($Property.PSObject.Properties['ValidDisplayValues']) { $displayValues = @($Property.ValidDisplayValues) }
   if ($Property.PSObject.Properties['ValidRegistryValues']) { $registryValues = @($Property.ValidRegistryValues) }
+  # Standardized keywords use raw 0 for disabled, whatever the driver calls it ('Off', 'Aus', ...).
+  if ($DisplayValue -eq 'Disabled' -and $Property.PSObject.Properties['RegistryKeyword'] -and
+      ([string]$Property.RegistryKeyword).StartsWith('*') -and @($registryValues | ForEach-Object { [string]$_ }) -ccontains '0') {
+    return '0'
+  }
   for ($i = 0; $i -lt $displayValues.Count; $i++) {
     if ([string]::Equals([string]$displayValues[$i], $DisplayValue, [System.StringComparison]::OrdinalIgnoreCase)) {
       if ($i -lt $registryValues.Count) { return [string]$registryValues[$i] }
@@ -56,21 +61,21 @@ function Set-NetworkTuningNicAdvancedPropertyIfSupported {
   # Prefer standardized RegistryKeywords over localized DisplayNames
   $keyword = if ($script:NetworkTuningNicKeywordMap.ContainsKey($DisplayName)) { $script:NetworkTuningNicKeywordMap[$DisplayName] } else { $null }
 
-  $property = if ($keyword) {
-    Get-NetAdapterAdvancedProperty -Name $Name -RegistryKeyword $keyword -ErrorAction SilentlyContinue
-  } else {
-    Get-NetAdapterAdvancedProperty -Name $Name -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq $DisplayName }
-  }
+  # -RegistryKeyword takes wildcards, so '*EEE' would also change 'AdvancedEEE'. Compare here
+  # and pass the property itself on.
+  $property = @(Get-NetAdapterAdvancedProperty -Name $Name -ErrorAction SilentlyContinue | Where-Object {
+      if ($keyword) { [string]$_.RegistryKeyword -eq $keyword } else { $_.DisplayName -eq $DisplayName }
+    })
 
-  if (-not $property) {
+  if ($property.Count -eq 0) {
     Write-Verbose -Message ("{0}: property '{1}' (keyword={2}) not found or not supported." -f $Name, $DisplayName, $keyword)
-    return $true
+    return 'Unsupported'
   }
 
   $backupKey = "{0}|{1}" -f $Name, $(if ($keyword) { $keyword } else { $DisplayName })
   if ($null -ne $BackedUpProperty -and -not $BackedUpProperty.Contains($backupKey)) {
     Write-Warning -Message ("Network adapter '{0}': '{1}' was not changed because the backup holds no restorable value for it." -f $Name, $DisplayName)
-    return $true
+    return 'Unsupported'
   }
 
   if ($DryRun) {
@@ -87,14 +92,14 @@ function Set-NetworkTuningNicAdvancedPropertyIfSupported {
   try {
     if ($keyword) {
       # $Value is a display value; RegistryValue needs the matching raw registry data.
-      $registryValue = Resolve-NetworkTuningNicRegistryValue -Property @($property)[0] -DisplayValue $Value
+      $registryValue = Resolve-NetworkTuningNicRegistryValue -Property $property[0] -DisplayValue $Value
       if ($null -eq $registryValue) {
         Write-Warning -Message ("Network adapter '{0}': '{1}' does not offer the value '{2}', so it was not changed." -f $Name, $DisplayName, $Value)
         return $false
       }
-      Set-NetAdapterAdvancedProperty -Name $Name -RegistryKeyword $keyword -RegistryValue $registryValue -NoRestart -ErrorAction Stop | Out-Null
+      Set-NetAdapterAdvancedProperty -InputObject $property -RegistryValue $registryValue -NoRestart -ErrorAction Stop | Out-Null
     } else {
-      Set-NetAdapterAdvancedProperty -Name $Name -DisplayName $DisplayName -DisplayValue $Value -NoRestart -ErrorAction Stop | Out-Null
+      Set-NetAdapterAdvancedProperty -InputObject $property -DisplayValue $Value -NoRestart -ErrorAction Stop | Out-Null
     }
     return $true
   } catch {
@@ -156,7 +161,6 @@ function Set-NetworkTuningNicConfiguration {
 
   $allSucceeded = $true
   $appliedCount = 0
-  $declinedCount = 0
   foreach ($nic in $adapters) {
     Write-NetworkTuningInformation -Message ("NIC: {0}" -f $nic.Name)
 
@@ -165,13 +169,18 @@ function Set-NetworkTuningNicConfiguration {
       $value = 'Disabled'
       $propertySucceeded = Set-NetworkTuningNicAdvancedPropertyIfSupported -Name $nic.Name -DisplayName $displayName -Value $value -BackedUpProperty $backedUpProperty -DryRun:$DryRun
       if ($false -eq $propertySucceeded) { $allSucceeded = $false }
-      elseif (Test-NetworkTuningActionDeclined -Result $propertySucceeded) { $declinedCount++ }
+      elseif (Test-NetworkTuningActionDeclined -Result $propertySucceeded) { continue }
+      elseif ($propertySucceeded -is [string] -and $propertySucceeded -ceq 'Unsupported') { continue }
       else { $appliedCount++ }
     }
 
   }
 
-  # 'Skipped' means every change was declined and nothing was applied.
-  if ($allSucceeded -and $appliedCount -eq 0 -and $declinedCount -gt 0 -and -not $DryRun) { return 'Skipped' }
+  if ($appliedCount -gt 0 -and -not $DryRun) {
+    Write-NetworkTuningInformation -Message 'NIC changes take effect after the adapter restarts (reboot, or run Restart-NetAdapter).'
+  }
+
+  # 'Skipped' means nothing was applied: every change was declined or unsupported.
+  if ($allSucceeded -and $appliedCount -eq 0 -and -not $DryRun) { return 'Skipped' }
   return $allSucceeded
 }

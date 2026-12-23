@@ -1,4 +1,10 @@
-use super::{APP_ID, SERVICE, credentials, ffi::*, identity};
+use super::{
+    super::{admission::Admission, framing::encode_response},
+    APP_ID, SERVICE, credentials,
+    ffi::*,
+    identity,
+    slots::{Request, Slots},
+};
 use crate::{
     HelperError, HelperServer, Result,
     protocol::{MAX_FRAME_BYTES, SignedFrame, WireError},
@@ -16,7 +22,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 const CANCEL_RESULT_GRACE: Duration = Duration::from_secs(10);
 const CONNECTION_CLEANUP_TIMEOUT: Duration = Duration::from_secs(12);
@@ -136,9 +142,8 @@ fn begin_exchange(message: Message) -> Result<(Connection, oneshot::Receiver<Res
 struct State {
     runtime: tokio::runtime::Handle,
     servers: Mutex<HashMap<u32, HelperServer>>,
-    connections: Mutex<HashMap<usize, PeerConnection>>,
-    admission: Arc<Semaphore>,
-    removal: Mutex<Option<OwnedSemaphorePermit>>,
+    connections: Mutex<Slots<PeerConnection>>,
+    admission: Admission,
     requests: AtomicUsize,
     request_idle: Notify,
     shutting_down: AtomicBool,
@@ -162,26 +167,49 @@ impl Drop for RequestGuard {
     }
 }
 
+/// Keeps the user's server while its key is the one on disk. With another key on disk nothing
+/// new can use that server, and `idle` confirms that nothing does. A quarantined server stays,
+/// because its abandoned operation may still run.
+fn adopt_secret<T>(
+    servers: &mut HashMap<u32, HelperServer>,
+    uid: u32,
+    secret: [u8; 32],
+    idle: impl FnOnce() -> Result<T>,
+) -> Result<HelperServer> {
+    let _idle = match servers.get(&uid) {
+        Some(server) if server.uses_secret(&secret) => return Ok(server.clone()),
+        Some(server) if server.is_quarantined() => {
+            return Err(unavailable(crate::platform::QUARANTINED));
+        }
+        Some(_) => Some(idle()?),
+        None if servers.len() >= 64 => return Err(unavailable("Helper client limit reached")),
+        None => None,
+    };
+    let server = HelperServer::new(secret, u64::from(uid));
+    servers.insert(uid, server.clone());
+    Ok(server)
+}
+
 impl State {
-    fn server(&self, uid: u32, bootstrap: bool) -> Result<HelperServer> {
-        let mut servers = self
-            .servers
+    fn servers(&self) -> Result<std::sync::MutexGuard<'_, HashMap<u32, HelperServer>>> {
+        self.servers
             .lock()
-            .map_err(|_| HelperError::Protocol("Credential state lock poisoned".into()))?;
+            .map_err(|_| HelperError::Protocol("Credential state lock poisoned".into()))
+    }
+    fn server(&self, uid: u32) -> Result<HelperServer> {
+        let mut servers = self.servers()?;
         if let Some(server) = servers.get(&uid) {
             return Ok(server.clone());
         }
-        if servers.len() >= 64 {
-            return Err(unavailable("Helper client limit reached"));
-        }
-        let secret = if bootstrap {
-            credentials::provision(uid)?
-        } else {
-            credentials::read(uid)?
-        };
-        let server = HelperServer::new(secret, u64::from(uid));
-        servers.insert(uid, server.clone());
-        Ok(server)
+        let secret = credentials::read(uid)?;
+        adopt_secret(&mut servers, uid, secret, || Ok(()))
+    }
+    fn bootstrap(&self, uid: u32) -> Result<()> {
+        let secret = credentials::provision(uid)?;
+        adopt_secret(&mut *self.servers()?, uid, secret, || {
+            self.admission.operation()
+        })
+        .map(|_| ())
     }
     async fn handle(
         self: Arc<Self>,
@@ -192,44 +220,29 @@ impl State {
     ) -> Result<Value> {
         match message {
             Message::Status => {
-                Ok(json!({"protocol":1,"active":self.admission.available_permits()==0}))
+                let quarantined = self
+                    .servers()?
+                    .get(&uid)
+                    .is_some_and(HelperServer::is_quarantined);
+                Ok(
+                    json!({"protocol":1,"active":self.admission.is_active(),"quarantined":quarantined}),
+                )
             }
             Message::CancelRun { run_id } => {
-                Ok(json!({"cancelled":self.server(uid, false)?.cancel_run(run_id)}))
+                Ok(json!({"cancelled":self.server(uid)?.cancel_run(run_id)}))
             }
             Message::Bootstrap => {
-                self.server(uid, true)?;
+                self.bootstrap(uid)?;
                 Ok(json!({"credential_provisioned":true}))
             }
             Message::PrepareRemoval => {
-                let mut removal = self
-                    .removal
-                    .lock()
-                    .map_err(|_| HelperError::Protocol("Removal lock poisoned".into()))?;
-                if removal.is_none() {
-                    let permit = self.admission.clone().try_acquire_owned().map_err(|_| {
-                        HelperError::Scope(
-                            "Cannot remove helper while an operation is active".into(),
-                        )
-                    })?;
-                    *removal = Some(permit);
-                }
+                self.admission.prepare_removal()?;
                 Ok(json!({"removal_prepared":true}))
             }
-            Message::AbortRemoval => {
-                let released = self
-                    .removal
-                    .lock()
-                    .map_err(|_| HelperError::Protocol("Removal lock poisoned".into()))?
-                    .take()
-                    .is_some();
-                Ok(json!({"removal_aborted":released}))
-            }
+            Message::AbortRemoval => Ok(json!({"removal_aborted":self.admission.abort_removal()?})),
             Message::Operation { frame } => {
-                let _permit = self.admission.clone().try_acquire_owned().map_err(|_| {
-                    HelperError::Scope("Another helper operation or removal is active".into())
-                })?;
-                let server = self.server(uid, false)?;
+                let _permit = self.admission.operation()?;
+                let server = self.server(uid)?;
                 let result = server
                     .handle(
                         frame,
@@ -246,7 +259,7 @@ impl State {
         }
     }
 }
-fn finish_reply(state: &Arc<State>, id: usize, peer: &Xpc, message: &Xpc, result: Result<Value>) {
+fn finish_reply(state: &Arc<State>, id: u64, peer: &Xpc, message: &Xpc, result: Result<Value>) {
     send_reply(peer, message, result);
     // Wait until the reply has entered XPC's outgoing channel before cancelling.
     // A completed request never depends on the client voluntarily disconnecting.
@@ -255,25 +268,15 @@ fn finish_reply(state: &Arc<State>, id: usize, peer: &Xpc, message: &Xpc, result
         if let Some(state) = weak.upgrade()
             && let Ok(mut connections) = state.connections.lock()
         {
-            connections.remove(&id);
+            connections.remove(id);
         }
     });
     unsafe { xpc_connection_send_barrier(peer.0, &barrier) };
 }
 fn send_reply(peer: &Xpc, message: &Xpc, result: Result<Value>) {
-    let response = result.map_err(WireError::from);
-    let mut bytes = match serde_json::to_vec(&response) {
-        Ok(bytes) => bytes,
-        Err(_) => return,
+    let Ok(bytes) = encode_response(result) else {
+        return;
     };
-    if bytes.len() > MAX_FRAME_BYTES {
-        bytes = serde_json::to_vec(&std::result::Result::<Value, WireError>::Err(
-            WireError::from(HelperError::Protocol(
-                "Helper response exceeds 1 MiB".into(),
-            )),
-        ))
-        .expect("bounded error serializes");
-    }
     let raw = unsafe { xpc_dictionary_create_reply(message.0) };
     if raw.is_null() {
         return;
@@ -307,9 +310,8 @@ pub async fn serve() -> Result<()> {
     let state = Arc::new(State {
         runtime: tokio::runtime::Handle::current(),
         servers: Mutex::new(HashMap::new()),
-        connections: Mutex::new(HashMap::new()),
-        admission: Arc::new(Semaphore::new(1)),
-        removal: Mutex::new(None),
+        connections: Mutex::new(Slots::new(64)),
+        admission: Admission::new(),
         requests: AtomicUsize::new(0),
         request_idle: Notify::new(),
         shutting_down: AtomicBool::new(false),
@@ -325,29 +327,22 @@ pub async fn serve() -> Result<()> {
             unsafe { xpc_connection_cancel(peer) };
             return;
         }
-        let id = peer as usize;
+        let address = peer as usize;
         let disconnected = CancellationToken::new();
         let Ok(mut connections) = service.connections.lock() else {
             unsafe { xpc_connection_cancel(peer) };
             return;
         };
-        if connections.len() >= 64 {
+        let Some(id) = connections.insert(PeerConnection {
+            _connection: Connection(unsafe { Xpc::retain(peer) }),
+            disconnected: disconnected.clone(),
+        }) else {
             unsafe { xpc_connection_cancel(peer) };
             return;
-        }
-        let connection = unsafe { Xpc::retain(peer) };
-        connections.insert(
-            id,
-            PeerConnection {
-                _connection: Connection(connection),
-                disconnected: disconnected.clone(),
-            },
-        );
+        };
         drop(connections);
-        let used = Arc::new(AtomicBool::new(false));
         let weak = Arc::downgrade(&service);
         let token = disconnected.clone();
-        let once = used.clone();
         let event = RcBlock::new(move |message: Object| {
             let Some(state) = weak.upgrade() else { return };
             if message.is_null()
@@ -357,23 +352,24 @@ pub async fn serve() -> Result<()> {
             {
                 token.cancel();
                 if let Ok(mut connections) = state.connections.lock() {
-                    connections.remove(&id);
+                    connections.remove(id);
                 }
                 return;
             }
-            let peer = unsafe { Xpc::retain(id as Object) };
+            let peer = unsafe { Xpc::retain(address as Object) };
             let message = unsafe { Xpc::retain(message) };
-            if once.swap(true, Ordering::SeqCst) {
-                finish_reply(
-                    &state,
-                    id,
-                    &peer,
-                    &message,
-                    Err(HelperError::Scope(
-                        "One request per connection is allowed".into(),
-                    )),
-                );
-                return;
+            let request = match state.connections.lock() {
+                Ok(mut connections) => connections.begin_request(id),
+                Err(_) => Request::Gone,
+            };
+            match request {
+                Request::First => {}
+                Request::Repeated => {
+                    let error = HelperError::Scope("One request per connection is allowed".into());
+                    finish_reply(&state, id, &peer, &message, Err(error));
+                    return;
+                }
+                Request::Gone => return,
             }
             if let Err(error) = identity::verify_message(message.0, APP_ID) {
                 finish_reply(&state, id, &peer, &message, Err(error));
@@ -424,11 +420,10 @@ pub async fn serve() -> Result<()> {
         let idle = Arc::downgrade(&service);
         service.runtime.spawn(async move {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            if !used.load(Ordering::SeqCst)
-                && let Some(state) = idle.upgrade()
+            if let Some(state) = idle.upgrade()
                 && let Ok(mut connections) = state.connections.lock()
             {
-                connections.remove(&id);
+                connections.expire(id);
             }
         });
     });
@@ -455,4 +450,25 @@ pub async fn serve() -> Result<()> {
     })
     .await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_key_replaces_the_server_only_while_nothing_runs() {
+        let mut servers = HashMap::new();
+        let busy = || Err::<(), _>(HelperError::Scope("active".into()));
+        adopt_secret(&mut servers, 501, [1; 32], busy).unwrap();
+        adopt_secret(&mut servers, 501, [1; 32], busy).unwrap();
+        assert!(adopt_secret(&mut servers, 501, [2; 32], busy).is_err());
+        assert!(servers[&501].uses_secret(&[1; 32]));
+        adopt_secret(&mut servers, 501, [2; 32], || Ok(())).unwrap();
+        assert!(servers[&501].uses_secret(&[2; 32]));
+
+        servers[&501].quarantine();
+        assert!(adopt_secret(&mut servers, 501, [3; 32], || Ok(())).is_err());
+        assert!(servers[&501].is_quarantined());
+    }
 }

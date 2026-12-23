@@ -52,6 +52,7 @@ async function startRun() {
   try {
     await command('start_run', { request: state.previewRequest, out: control('out').value });
     invalidatePreview();
+    $('plan-state').textContent = 'Run started. Review a fresh plan before starting another.';
     await pollRun();
   } catch (error) {
     $('plan-error').textContent = errorMessage(error);

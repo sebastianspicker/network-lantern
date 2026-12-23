@@ -98,7 +98,69 @@ pub(super) fn normalize(data: Value) -> Result<NormalizedReport> {
         data,
     })
 }
+/// Whether `data` is a run summary whose measurements are separate files next to it.
+/// An exported run embeds them instead, whatever its file name.
+pub(super) fn has_separate_measurements(data: &Value, path: &Path) -> bool {
+    data.get("schema_version")
+        .is_some_and(supported_record_version)
+        && data.get("run_id").is_some_and(Value::is_string)
+        && data.get("results").is_none()
+        && path.file_name().is_some_and(|name| name == "summary.json")
+}
+/// The measurements an interrupted run left behind without a summary.
+fn read_incomplete_run(directory: &Path) -> Result<NormalizedReport> {
+    if directory.join("summary.json").exists() {
+        return Err(Error::validation(format!(
+            "{} is a run directory; open its summary.json",
+            directory.display()
+        )));
+    }
+    let mut files = std::fs::read_dir(directory)?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().is_some_and(|name| {
+                let name = name.to_string_lossy();
+                name.starts_with("measurement-") && name.ends_with(".json")
+            })
+        })
+        .collect::<Vec<_>>();
+    if files.is_empty() {
+        return Err(Error::validation(format!(
+            "{} holds no measurements",
+            directory.display()
+        )));
+    }
+    files.sort();
+    let mut bytes = 0;
+    let mut rows = Vec::new();
+    for file in files {
+        let row = read_bounded(&file, REPORT_LIMIT)?;
+        bytes += row.len();
+        if bytes > REPORT_LIMIT {
+            return Err(Error::validation(format!(
+                "{} exceeds {REPORT_LIMIT} bytes; read its measurement files directly",
+                directory.display()
+            )));
+        }
+        rows.push(
+            serde_json::from_slice(&row)
+                .unwrap_or_else(|error| json!({"error":format!("Invalid JSON: {error}")})),
+        );
+    }
+    let total = rows.len() as u64;
+    let mut report = normalize(json!({"results":rows}))?;
+    report.source_schema = "rust-v1-incomplete".into();
+    report.status = Some("Incomplete".into());
+    report.total = Some(total);
+    Ok(report)
+}
 pub fn read(path: &Path) -> Result<NormalizedReport> {
+    if path.is_dir() {
+        lantern_platform::check_path(path)?;
+        return read_incomplete_run(path);
+    }
     match path
         .extension()
         .and_then(|s| s.to_str())

@@ -23,5 +23,5 @@ function Invoke-PathpingRaw {
   $sw = Get-ToolIpSwitch -Protocol $Protocol
   $toolArgs = & $ArgBuilder $($sw.Pathping) $HostName
   if ($toolArgs -isnot [System.Array]) { $toolArgs = @($toolArgs) }
-  return Invoke-NativeToolWithTimeout -FilePath 'pathping' -ArgumentList ([string[]]$toolArgs) -TimeoutSec $TimeoutSec
+  return Invoke-NativeToolWithTimeout -FilePath (Get-NativeSystemToolPath -Name PATHPING) -ArgumentList ([string[]]$toolArgs) -TimeoutSec $TimeoutSec
 }

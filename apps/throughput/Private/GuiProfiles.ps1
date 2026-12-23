@@ -88,7 +88,12 @@ function Set-RunFormFromSelectedProfile {
 }
 
 function Save-ProfileFromForm {
-  param([System.Windows.Forms.Form]$Form)
+  param(
+    [Parameter(Mandatory)]
+    [System.Windows.Forms.Form]$Form,
+    [Parameter(Mandatory)]
+    [System.Windows.Forms.ErrorProvider]$ErrorProvider
+  )
   try {
     $nameBox = $Form.Controls.Find('txtProfileName', $true) | Select-Object -First 1
     $profileName = $nameBox.Text.Trim()
@@ -102,6 +107,11 @@ function Save-ProfileFromForm {
     }
     if ($profileName -match '[/\\:\*\?"<>\|\x00]') {
       [System.Windows.Forms.MessageBox]::Show('Profile name contains invalid characters.', 'Validation', 'OK', 'Warning')
+      return
+    }
+    # Saving drops an invalid value with a warning the GUI never shows, so refuse it here.
+    if (-not (Test-RunFormValid -Form $Form -ErrorProvider $ErrorProvider)) {
+      [System.Windows.Forms.MessageBox]::Show('Profile not saved. Correct the highlighted settings on the Run tab.', 'Validation', 'OK', 'Warning')
       return
     }
     $profilesPath = Get-ProfilesFileFromForm -Form $Form

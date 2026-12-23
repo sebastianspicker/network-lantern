@@ -53,27 +53,29 @@ pub fn list_runs(directory: &Path, offset: usize, limit: usize) -> Result<Value>
     let total = paths.len();
     let mut runs = Vec::new();
     for path in paths.skip(offset).take(limit) {
+        // JSON holds only Unicode; a run with another name must not break the list.
+        let shown = path.to_string_lossy();
         if path.is_dir() {
-            runs.push(json!({"path":path,"status":"Incomplete","error":INCOMPLETE_RUN}));
+            runs.push(json!({"path":shown,"status":"Incomplete","error":INCOMPLETE_RUN}));
             continue;
         }
         match read(&path) {
             Ok(mut summary) => {
                 summary.data = Value::Null;
-                let row = json!({"path":path,"summary":summary});
+                let row = json!({"path":shown,"summary":summary});
                 if serde_json::to_vec(&row)
                     .map_err(|error| Error::validation(error.to_string()))?
                     .len()
                     > 4096
                 {
                     runs.push(json!({
-                        "path":path,"error":"Summary metadata exceeds the listing limit; open the report directly"
+                        "path":shown,"error":"Summary metadata exceeds the listing limit; open the report directly"
                     }));
                 } else {
                     runs.push(row);
                 }
             }
-            Err(error) => runs.push(json!({"path":path,"error":error})),
+            Err(error) => runs.push(json!({"path":shown,"error":error})),
         }
     }
     let legacy = directory.join("iperf3_run_index.json");
@@ -86,13 +88,13 @@ pub fn list_runs(directory: &Path, offset: usize, limit: usize) -> Result<Value>
                     > 512 * 1024
                 {
                     Some(json!({
-                        "path":legacy,"error":"Legacy index exceeds listing limit; use runs show to read it directly"
+                        "path":legacy.to_string_lossy(),"error":"Legacy index exceeds listing limit; use runs show to read it directly"
                     }))
                 } else {
                     Some(value)
                 }
             }
-            Err(error) => Some(json!({"path":legacy,"error":error})),
+            Err(error) => Some(json!({"path":legacy.to_string_lossy(),"error":error})),
         }
     } else {
         None
@@ -128,9 +130,11 @@ fn start_millis(path: &Path) -> i64 {
     if path.is_file()
         && path.file_name().is_none_or(|name| name != "summary.json")
         && let Ok(report) = read_json(path, SORT_KEY_LIMIT)
-        && let Some(text) =
-            field(&report, &["timestamp", "started_utc", "startedUtc"]).and_then(Value::as_str)
-        && let Ok(time) = chrono::DateTime::parse_from_rfc3339(text)
+        // The legacy `Timestamp` is a file-name stamp; `StartedUtc` holds the time.
+        && let Some(time) = ["timestamp", "started_utc", "startedUtc"]
+            .into_iter()
+            .filter_map(|key| field(&report, &[key])?.as_str())
+            .find_map(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
     {
         return time.timestamp_millis();
     }

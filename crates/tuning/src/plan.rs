@@ -157,6 +157,17 @@ fn validate(config: &TuningConfig) -> Result<()> {
         ));
     }
     if config.action != TuningAction::Verify
+        && !config.allow_unsafe_backup_folder
+        && config
+            .backup_folder
+            .as_ref()
+            .is_some_and(|path| has_short_name(path))
+    {
+        return Err(TuningError::Validation(
+            "backupFolder uses a short name such as PROGRA~1, which can stand for a protected folder; write the full name".into(),
+        ));
+    }
+    if config.action != TuningAction::Verify
         && config.backup_folder.as_ref().is_some_and(|path| {
             path.as_os_str()
                 .to_string_lossy()
@@ -183,23 +194,22 @@ pub(crate) fn valid_windows_exe(value: &str) -> bool {
 }
 
 fn sensitive_backup_folder(path: &std::path::Path) -> bool {
-    let normalized = path
-        .as_os_str()
+    path.as_os_str()
         .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase();
-    [
-        r"c:\windows",
-        r"c:\windows\system32",
-        r"c:\program files",
-        r"c:\program files (x86)",
-    ]
-    .iter()
-    .any(|root| normalized == *root || normalized.starts_with(&format!("{root}\\")))
-        || normalized
-            .split('\\')
-            .any(|part| matches!(part, "windows" | "program files" | "program files (x86)"))
+        .to_ascii_lowercase()
+        .split(['\\', '/'])
+        // Windows drops trailing dots and spaces, so `Windows.` is `Windows`.
+        .map(|part| part.trim_end_matches(['.', ' ']))
+        .any(|part| matches!(part, "windows" | "program files" | "program files (x86)"))
+}
+
+/// Whether a part looks like an 8.3 name, for example `PROGRA~1`.
+fn has_short_name(path: &std::path::Path) -> bool {
+    path.as_os_str()
+        .to_string_lossy()
+        .split(['\\', '/'])
+        .filter_map(|part| part.split_once('~'))
+        .any(|(_, rest)| rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 #[cfg(test)]
@@ -252,6 +262,15 @@ mod tests {
             },
             TuningConfig {
                 backup_folder: Some(r"C:\Windows\Temp\Lantern".into()),
+                ..Default::default()
+            },
+            // Windows drops trailing dots and spaces, and short names reach Program Files.
+            TuningConfig {
+                backup_folder: Some(r"C:\Windows. \Lantern".into()),
+                ..Default::default()
+            },
+            TuningConfig {
+                backup_folder: Some(r"C:\PROGRA~1\Lantern".into()),
                 ..Default::default()
             },
             TuningConfig {

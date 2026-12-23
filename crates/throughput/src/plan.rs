@@ -59,6 +59,38 @@ impl ThroughputPlan {
     }
 }
 
+const MAX_SATURATION_STEPS: u64 = 1000;
+
+/// Steps of the UDP ramp per DSCP class and direction.
+fn saturation_steps(config: &SuiteConfig) -> u64 {
+    if config.protocol == Protocol::Tcp
+        || config.single_test
+        || config.udp_max_bps <= config.udp_start_bps
+    {
+        0
+    } else {
+        ((config.udp_max_bps - config.udp_start_bps) / config.udp_step_bps + 1)
+            .min(MAX_SATURATION_STEPS)
+    }
+}
+
+/// A note when the UDP ramp ends before `udp_max_bps` because of its step cap.
+/// Expects a configuration that [`plan`] accepted.
+pub fn ramp_warning(config: &SuiteConfig) -> Option<String> {
+    let steps = saturation_steps(config);
+    let highest = config
+        .udp_start_bps
+        .saturating_add(config.udp_step_bps.saturating_mul(steps.checked_sub(1)?));
+    (highest.saturating_add(config.udp_step_bps) <= config.udp_max_bps).then(|| {
+        let mbps = |bps: u64| bps as f64 / 1_000_000.0;
+        format!(
+            "The UDP ramp is limited to {MAX_SATURATION_STEPS} steps and ends at {} Mbit/s, below the configured maximum of {} Mbit/s; raise udp_step_bps to reach it",
+            mbps(highest),
+            mbps(config.udp_max_bps)
+        )
+    })
+}
+
 pub fn plan(config: &SuiteConfig, capabilities: ServerCapabilities) -> Result<ThroughputPlan> {
     validate(config)?;
     let dscp_count = if config.single_test {
@@ -72,14 +104,7 @@ pub fn plan(config: &SuiteConfig, capabilities: ServerCapabilities) -> Result<Th
     } else {
         direction_count * config.tcp_streams.len() as u64 * config.tcp_windows_bytes.len() as u64
     };
-    let saturation_steps = if config.protocol == Protocol::Tcp
-        || config.single_test
-        || config.udp_max_bps <= config.udp_start_bps
-    {
-        0
-    } else {
-        ((config.udp_max_bps - config.udp_start_bps) / config.udp_step_bps + 1).min(1000)
-    };
+    let saturation_steps = saturation_steps(config);
     let udp_per_dscp = if config.protocol == Protocol::Tcp || config.single_test {
         0
     } else {
@@ -332,29 +357,25 @@ impl Iterator for TestPlanIter<'_> {
                 self.stage = 2;
                 self.direction = 0;
             }
-            if cfg.protocol != Protocol::Tcp && cfg.udp_max_bps > cfg.udp_start_bps {
-                let steps =
-                    ((cfg.udp_max_bps - cfg.udp_start_bps) / cfg.udp_step_bps + 1).min(1000);
-                if self.saturation_step < steps {
-                    let dir = [Direction::Tx, Direction::Rx][self.direction];
-                    let rate = cfg
-                        .udp_start_bps
-                        .saturating_add(cfg.udp_step_bps.saturating_mul(self.saturation_step));
-                    self.direction += 1;
-                    if self.direction == 2 {
-                        self.direction = 0;
-                        self.saturation_step += 1;
-                    }
-                    return Some(self.spec(PlanCase {
-                        protocol: Protocol::Udp,
-                        direction: dir,
-                        dscp,
-                        streams: 1,
-                        window: None,
-                        udp_rate: Some(rate),
-                        phase: TestPhase::UdpSaturation,
-                    }));
+            if self.saturation_step < saturation_steps(cfg) {
+                let dir = [Direction::Tx, Direction::Rx][self.direction];
+                let rate = cfg
+                    .udp_start_bps
+                    .saturating_add(cfg.udp_step_bps.saturating_mul(self.saturation_step));
+                self.direction += 1;
+                if self.direction == 2 {
+                    self.direction = 0;
+                    self.saturation_step += 1;
                 }
+                return Some(self.spec(PlanCase {
+                    protocol: Protocol::Udp,
+                    direction: dir,
+                    dscp,
+                    streams: 1,
+                    window: None,
+                    udp_rate: Some(rate),
+                    phase: TestPhase::UdpSaturation,
+                }));
             }
             self.dscp += 1;
             self.stage = 0;
@@ -412,6 +433,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_ramp_cut_by_the_step_cap_says_where_it_ends() {
+        let mut config = SuiteConfig {
+            udp_start_bps: 1_000_000,
+            udp_step_bps: 5_000_000,
+            udp_max_bps: 10_000_000_000,
+            ..SuiteConfig::default()
+        };
+        let warning = ramp_warning(&config).unwrap();
+        assert!(warning.contains("4996 Mbit/s"), "{warning}");
+        config.udp_step_bps = 10_000_000;
+        assert_eq!(ramp_warning(&config), None);
+        assert_eq!(ramp_warning(&SuiteConfig::default()), None);
+    }
     #[test]
     fn port_zero_is_rejected() {
         let config = SuiteConfig {

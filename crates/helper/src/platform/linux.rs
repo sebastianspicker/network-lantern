@@ -2,7 +2,8 @@
 mod credentials;
 use super::{
     HelperStatus, RegistrationState,
-    framing::{read_body, write_frame},
+    admission::Admission,
+    framing::{read_body, write_frame, write_response},
 };
 use crate::{
     HelperError, HelperServer, Result,
@@ -21,7 +22,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::Semaphore,
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
@@ -78,13 +79,18 @@ fn owner_uid() -> Result<u32> {
         .parse()
         .map_err(|_| HelperError::Validation("Service owner UID is invalid".into()))
 }
-fn socket_path(uid: u32) -> PathBuf {
-    PathBuf::from(SOCKET_ROOT).join(format!("helper-{uid}.sock"))
+/// Each user has a folder of their own, because systemd deletes it when the unit stops.
+fn runtime_directory(uid: u32) -> PathBuf {
+    Path::new(SOCKET_ROOT).join(uid.to_string())
 }
-fn protected_runtime(create: bool) -> Result<()> {
+fn socket_path(uid: u32) -> PathBuf {
+    runtime_directory(uid).join("helper.sock")
+}
+fn protected_runtime(uid: u32, create: bool) -> Result<()> {
+    let directory = runtime_directory(uid);
     // Every existing ancestor must be root-owned and immune to unprivileged replacement.
-    for path in [Path::new("/run"), Path::new(SOCKET_ROOT)] {
-        if create && path == Path::new(SOCKET_ROOT) {
+    for path in [Path::new("/run"), Path::new(SOCKET_ROOT), &directory] {
+        if create && path != Path::new("/run") {
             match std::fs::create_dir(path) {
                 Ok(()) => std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
                     .map_err(|e| HelperError::transport("protect runtime directory", e))?,
@@ -117,30 +123,34 @@ pub(super) async fn status() -> Result<HelperStatus> {
                 service_reachable: false,
                 authorized: false,
                 detail: Some(
-                    "The per-user system helper is stopped or its deployment assets are absent"
+                    "The per-user system helper is stopped, for example after a restart, or not installed; register to start it"
                         .into(),
                 ),
             });
         }
         Err(e) => return Err(HelperError::transport("inspect helper socket", e)),
     };
-    protected_runtime(false)?;
+    protected_runtime(uid, false)?;
     if !metadata.file_type().is_socket() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
         return Err(HelperError::Authorization(
             "Helper socket has an unsafe owner or mode".into(),
         ));
     }
-    let reachable = exchange(Message::Status, &CancellationToken::new(), FRAME_TIMEOUT)
+    let reply = exchange(Message::Status, &CancellationToken::new(), FRAME_TIMEOUT)
         .await
-        .is_ok();
+        .ok();
+    let reachable = reply.is_some();
+    let quarantined = reply.is_some_and(|reply| reply["quarantined"] == true);
     let credential = load_secret().is_ok();
     Ok(HelperStatus {
         registration: RegistrationState::Registered,
         service_reachable: reachable,
-        authorized: reachable && credential,
+        authorized: reachable && credential && !quarantined,
         detail: Some(
             if !reachable {
                 "Service did not complete an authenticated root-peer status exchange"
+            } else if quarantined {
+                super::QUARANTINED
             } else if !credential {
                 "Per-user helper credential is absent or unsafe"
             } else {
@@ -154,11 +164,13 @@ pub(super) async fn register() -> Result<HelperStatus> {
     systemd_unit("StartUnit").await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let result = status().await?;
-        if result.authorized {
-            return Ok(result);
+        // For a moment the new socket still belongs to root, which `status` refuses.
+        let result = status().await;
+        if matches!(&result, Ok(status) if status.authorized) {
+            return result;
         }
         if tokio::time::Instant::now() >= deadline {
+            result?;
             return Err(HelperError::Unavailable("Service start did not produce an authenticated helper; inspect the installed unit and policy".into()));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -272,15 +284,13 @@ async fn exchange(
     }
 }
 async fn roundtrip(message: Message, deadline: Duration) -> Result<Value> {
-    protected_runtime(false)?;
+    let uid = unsafe { libc::geteuid() };
+    protected_runtime(uid, false)?;
     let work = async {
-        let mut stream = tokio::time::timeout(
-            FRAME_TIMEOUT,
-            UnixStream::connect(socket_path(unsafe { libc::geteuid() })),
-        )
-        .await
-        .map_err(|_| HelperError::Unavailable("Helper connection timed out".into()))?
-        .map_err(|e| HelperError::transport("connect helper", e))?;
+        let mut stream = tokio::time::timeout(FRAME_TIMEOUT, UnixStream::connect(socket_path(uid)))
+            .await
+            .map_err(|_| HelperError::Unavailable("Helper connection timed out".into()))?
+            .map_err(|e| HelperError::transport("connect helper", e))?;
         let peer = stream
             .peer_cred()
             .map_err(|e| HelperError::transport("authenticate helper", e))?;
@@ -391,11 +401,13 @@ pub(super) fn run(server: HelperServer) -> Result<()> {
             HelperError::Protocol("Helper service was not prepared for this process".into())
         })?;
     let mut credential = CredentialLease::new(startup.uid);
-    let service_result = tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|e| HelperError::transport("create helper runtime", e))?
-        .block_on(serve(server, startup.uid));
+        .map_err(|e| HelperError::transport("create helper runtime", e))?;
+    let service_result = runtime.block_on(serve(server, startup.uid));
+    // An abandoned name lookup must not hold up the revocation.
+    runtime.shutdown_timeout(Duration::from_secs(2));
     let revoke_result = credential.revoke();
     drop(startup);
     match (service_result, revoke_result) {
@@ -409,11 +421,11 @@ pub(super) fn run(server: HelperServer) -> Result<()> {
 }
 
 fn acquire_instance(uid: u32) -> Result<File> {
-    protected_runtime(true)?;
-    acquire_instance_at(Path::new(SOCKET_ROOT), uid, 0)
+    protected_runtime(uid, true)?;
+    acquire_instance_at(&runtime_directory(uid), 0)
 }
 
-fn acquire_instance_at(directory: &Path, uid: u32, expected_owner: u32) -> Result<File> {
+fn acquire_instance_at(directory: &Path, expected_owner: u32) -> Result<File> {
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -421,7 +433,7 @@ fn acquire_instance_at(directory: &Path, uid: u32, expected_owner: u32) -> Resul
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(directory.join(format!("helper-{uid}.lock")))
+        .open(directory.join("helper.lock"))
         .map_err(|e| HelperError::transport("open instance lock", e))?;
     let meta = lock
         .metadata()
@@ -439,8 +451,7 @@ fn acquire_instance_at(directory: &Path, uid: u32, expected_owner: u32) -> Resul
 }
 struct Service {
     server: HelperServer,
-    admission: Arc<Semaphore>,
-    removal: Mutex<Option<OwnedSemaphorePermit>>,
+    admission: Admission,
 }
 impl Service {
     async fn handle(
@@ -450,40 +461,21 @@ impl Service {
         cancel: CancellationToken,
     ) -> Result<Value> {
         match message {
-            Message::Status => {
-                Ok(json!({"protocol":1,"active":self.admission.available_permits()==0}))
-            }
+            Message::Status => Ok(json!({
+                "protocol":1,
+                "active":self.admission.is_active(),
+                "quarantined":self.server.is_quarantined(),
+            })),
             Message::CancelRun { run_id } => {
                 Ok(json!({"cancelled":self.server.cancel_run(run_id)}))
             }
             Message::PrepareRemoval => {
-                let mut removal = self
-                    .removal
-                    .lock()
-                    .map_err(|_| HelperError::Protocol("Removal lock poisoned".into()))?;
-                if removal.is_none() {
-                    let permit = self.admission.clone().try_acquire_owned().map_err(|_| {
-                        HelperError::Scope(
-                            "An operation is active; helper removal is refused".into(),
-                        )
-                    })?;
-                    *removal = Some(permit);
-                }
+                self.admission.prepare_removal()?;
                 Ok(json!({"removal_prepared":true}))
             }
-            Message::AbortRemoval => {
-                let released = self
-                    .removal
-                    .lock()
-                    .map_err(|_| HelperError::Protocol("Removal lock poisoned".into()))?
-                    .take()
-                    .is_some();
-                Ok(json!({"removal_aborted":released}))
-            }
+            Message::AbortRemoval => Ok(json!({"removal_aborted":self.admission.abort_removal()?})),
             Message::Operation { frame } => {
-                let _permit = self.admission.clone().try_acquire_owned().map_err(|_| {
-                    HelperError::Scope("Another helper operation or removal is active".into())
-                })?;
+                let _permit = self.admission.operation()?;
                 serde_json::to_value(self.server.handle(frame, peer, cancel).await?)
                     .map_err(|e| HelperError::Protocol(e.to_string()))
             }
@@ -513,8 +505,7 @@ async fn serve(server: HelperServer, uid: u32) -> Result<()> {
     }
     let service = Arc::new(Service {
         server,
-        admission: Arc::new(Semaphore::new(1)),
-        removal: Mutex::new(None),
+        admission: Admission::new(),
     });
     let slots = Arc::new(Semaphore::new(64));
     let shutdown = CancellationToken::new();
@@ -602,8 +593,7 @@ async fn serve_connection(
     if !can_reply {
         return result.map(|_| ());
     }
-    let response = result.map_err(WireError::from);
-    write_frame(&mut writer, &response, FRAME_TIMEOUT).await?;
+    write_response(&mut writer, result, FRAME_TIMEOUT).await?;
     writer
         .shutdown()
         .await
@@ -618,16 +608,16 @@ mod tests {
     fn instance_lock_prevents_rotation_by_a_second_incarnation() {
         let temp = tempfile::tempdir().unwrap();
         let uid = unsafe { libc::geteuid() };
-        let first = acquire_instance_at(temp.path(), uid, uid).unwrap();
+        let first = acquire_instance_at(temp.path(), uid).unwrap();
 
         assert!(matches!(
-            acquire_instance_at(temp.path(), uid, uid),
+            acquire_instance_at(temp.path(), uid),
             Err(HelperError::Unavailable(message))
                 if message.contains("Another helper instance")
         ));
 
         drop(first);
-        acquire_instance_at(temp.path(), uid, uid).unwrap();
+        acquire_instance_at(temp.path(), uid).unwrap();
     }
 
     #[test]
@@ -642,5 +632,11 @@ mod tests {
         );
         assert!(unit.contains("CapabilityBoundingSet=CAP_CHOWN CAP_DAC_READ_SEARCH CAP_NET_RAW"));
         assert!(!unit.contains("CAP_NET_ADMIN"));
+        // Stopping one user's unit must not delete the socket of another one.
+        assert!(unit.contains("RuntimeDirectory=network-lantern/%i\n"));
+        assert_eq!(
+            socket_path(1000),
+            Path::new("/run/network-lantern/1000/helper.sock")
+        );
     }
 }

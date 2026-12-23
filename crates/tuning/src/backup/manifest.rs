@@ -42,6 +42,13 @@ impl ArtifactKind {
         }
     }
 
+    /// Whether Restore writes this back. The others are kept for reference: this tool
+    /// never changes those values, so a later change to them is not its to undo.
+    #[cfg(any(windows, test))]
+    pub const fn is_restored(self) -> bool {
+        !matches!(self, Self::SystemProfile | Self::AfdParameters)
+    }
+
     pub const fn max_bytes(self) -> u64 {
         match self {
             Self::QosPolicies => super::MAX_QOS_BYTES,
@@ -174,7 +181,14 @@ pub fn parse_manifest_bounded(bytes: &[u8]) -> Result<BackupManifest> {
     enforce_json_depth(bytes, 32)?;
     let manifest: BackupManifest = serde_json::from_slice(bytes)
         .map_err(|error| TuningError::BackupInvalid(format!("invalid manifest JSON: {error}")))?;
-    if !(1..=4).contains(&manifest.schema_version) {
+    // Schema 4 is what the legacy engine writes when it backs up TcpipQos.
+    if manifest.schema_version > 4 {
+        return Err(TuningError::BackupIncompatible(format!(
+            "schema {} is newer than supported schema 4",
+            manifest.schema_version
+        )));
+    }
+    if manifest.schema_version == 0 {
         return Err(TuningError::BackupInvalid(
             "SchemaVersion must be 1, 2, 3, or 4".into(),
         ));
@@ -193,16 +207,10 @@ pub fn parse_manifest_bounded(bytes: &[u8]) -> Result<BackupManifest> {
         .into_iter()
         .map(ArtifactKind::file_name)
         .collect();
-    let mut folded = HashSet::new();
     for (name, digest) in &manifest.artifact_digests {
         if !known.contains(name.as_str()) {
             return Err(TuningError::BackupInvalid(format!(
                 "unknown artifact digest: {name}"
-            )));
-        }
-        if !folded.insert(name.to_ascii_lowercase()) {
-            return Err(TuningError::BackupInvalid(format!(
-                "duplicate artifact digest: {name}"
             )));
         }
         if digest.len() != 64
@@ -319,6 +327,28 @@ mod tests {
             );
             assert!(parse_manifest_bounded(json.as_bytes()).is_ok());
         }
+    }
+
+    #[test]
+    fn restore_leaves_reference_only_exports_alone() {
+        let restored = ArtifactKind::ALL
+            .into_iter()
+            .filter(|kind| kind.is_restored())
+            .collect::<Vec<_>>();
+        assert_eq!(restored.len(), 5);
+        assert!(!restored.contains(&ArtifactKind::SystemProfile));
+        assert!(!restored.contains(&ArtifactKind::AfdParameters));
+    }
+
+    #[test]
+    fn a_newer_schema_is_incompatible_rather_than_invalid() {
+        let json = format!(
+            r#"{{"SchemaVersion":5,"ToolName":"network-lantern",{COMPONENTS},"ArtifactDigests":{{}}}}"#
+        );
+        assert!(matches!(
+            parse_manifest_bounded(json.as_bytes()),
+            Err(TuningError::BackupIncompatible(_))
+        ));
     }
 
     #[test]

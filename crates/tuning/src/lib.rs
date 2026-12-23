@@ -4,6 +4,8 @@ mod backup;
 mod error;
 mod native;
 mod plan;
+#[cfg(any(windows, test))]
+mod qos;
 mod types;
 #[cfg(any(windows, test))]
 mod verification;

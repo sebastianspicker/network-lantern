@@ -12,8 +12,8 @@ pub use config::{
     Direction, DscpClass, IpVersion, MAX_UDP_RATE_BPS, Protocol, RetryPolicy, ServerCapabilities,
     SuiteConfig,
 };
-pub use error::{Result, ThroughputError};
-pub use plan::{TestPhase, TestPlanIter, TestResult, TestSpec, ThroughputPlan, plan};
+pub use error::{DSCP_SETUP_PHASE, Result, ThroughputError};
+pub use plan::{TestPhase, TestPlanIter, TestResult, TestSpec, ThroughputPlan, plan, ramp_warning};
 pub use protocol::Iperf3Client;
 
 mod preflight;
