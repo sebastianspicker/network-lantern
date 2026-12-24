@@ -250,10 +250,10 @@ function Set-GuiPresentationLabels {
   if ($detail) { $detail.Text = [string]$Model.Detail }
   if (-not ('System.Drawing.Color' -as [type])) { return }
   $toneColor = switch ($Model.Tone) {
-    'Success' { [System.Drawing.ColorTranslator]::FromHtml('#147D6F') }
-    'Warning' { [System.Drawing.ColorTranslator]::FromHtml('#8A5A00') }
-    'Error' { [System.Drawing.ColorTranslator]::FromHtml('#B42318') }
-    default { [System.Drawing.ColorTranslator]::FromHtml('#475467') }
+    'Success' { [System.Drawing.ColorTranslator]::FromHtml('#17644F') }
+    'Warning' { [System.Drawing.ColorTranslator]::FromHtml('#8F5A00') }
+    'Error' { [System.Drawing.ColorTranslator]::FromHtml('#B3231A') }
+    default { [System.Drawing.ColorTranslator]::FromHtml('#435060') }
   }
   if ($headline) { $headline.ForeColor = $toneColor }
 }

@@ -72,10 +72,6 @@
       next.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     });
   });
-  const horizontalTabs = matchMedia('(max-width: 1160px)');
-  const orientTabs = () => q('.workflow-tabs').setAttribute('aria-orientation', horizontalTabs.matches ? 'horizontal' : 'vertical');
-  horizontalTabs.addEventListener('change', orientTabs);
-  orientTabs();
   form.addEventListener('input', render);
   form.addEventListener('change', render);
   q('#reset').addEventListener('click', () => {

@@ -11,10 +11,11 @@ fi
 for executable in network-lantern-desktop network-lantern-helper network-lantern; do
   [[ -x "$root/target/$profile/$executable" ]] || { echo "Build $executable first" >&2; exit 1; }
 done
-mkdir -p "$output/Contents/MacOS" "$output/Contents/Library/LaunchDaemons" "$output/Contents/Library/HelperTools"
+mkdir -p "$output/Contents/MacOS" "$output/Contents/Resources" "$output/Contents/Library/LaunchDaemons" "$output/Contents/Library/HelperTools"
 cp "$root/target/$profile/network-lantern-desktop" "$output/Contents/MacOS/"
 cp "$root/target/$profile/network-lantern" "$output/Contents/MacOS/"
 cp "$root/target/$profile/network-lantern-helper" "$output/Contents/Library/HelperTools/"
+cp "$root/desktop/src-tauri/icons/icon.icns" "$output/Contents/Resources/"
 cp "$root/deployment/helper/macos/Info.plist" "$output/Contents/Info.plist"
 cp "$root/deployment/helper/macos/dev.network-lantern.helper.plist" "$output/Contents/Library/LaunchDaemons/"
 /usr/bin/plutil -lint "$output/Contents/Info.plist" "$output/Contents/Library/LaunchDaemons/dev.network-lantern.helper.plist"

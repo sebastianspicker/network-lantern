@@ -1,4 +1,9 @@
-# Network Lantern
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/lockup-dark.svg">
+    <img src="docs/brand/lockup-light.svg" alt="Network Lantern" height="72">
+  </picture>
+</h1>
 
 **Collect path and throughput evidence from a source checkout, and optionally inspect or change a limited set of Windows network settings.**
 

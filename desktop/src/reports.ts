@@ -1,7 +1,8 @@
 import { command } from './bridge';
 import { $, control } from './dom';
+import { comparisonSummary, evidence } from './evidence';
 import { beginTask, invalidateStatus } from './library';
-import { rowsPageLabel, runsPageLabel, runsStatus, type ReportPage, type RunsPage } from './model';
+import { rowsPageLabel, runsPageLabel, runsStatus, type Json, type ReportPage, type RunsPage } from './model';
 import { reportMetadata, runList } from './render';
 import { state } from './state';
 
@@ -24,8 +25,9 @@ const reports = {
 
 function clearComparison() {
   reports.comparisonGeneration++;
-  $('comparison').hidden = true;
+  for (const id of ['comparison', 'comparison-summary', 'comparison-json']) $(id).hidden = true;
   $('comparison').textContent = '';
+  $('comparison-summary').replaceChildren();
 }
 
 export function invalidateReport() {
@@ -55,6 +57,22 @@ export async function loadRuns(offset: number) {
   });
 }
 
+function showRows(rows: unknown[], offset: number, opened: boolean) {
+  const json = $<HTMLDetailsElement>('report-json');
+  $('report-rows').textContent = JSON.stringify(rows, null, 2);
+  $('report-tables').replaceChildren();
+  try {
+    const { html, omitted } = evidence(rows, offset);
+    $('report-tables').innerHTML = html;
+    // The JSON stays as the user left it while paging, but opens when it is the only view of a record.
+    if (omitted) json.open = true;
+    else if (opened) json.open = false;
+  } catch {
+    $('report-tables').textContent = 'These records cannot be shown as tables. The JSON below shows everything.';
+    json.open = true;
+  }
+}
+
 type History = 'reset' | 'next' | 'prev';
 
 export async function readReport(offset: number, path = control('report-path').value, history: History = 'reset') {
@@ -75,12 +93,13 @@ export async function readReport(offset: number, path = control('report-path').v
     if (history === 'next') reports.rowHistory.push(reports.rowsOffset);
     else if (history === 'prev') reports.rowHistory.pop();
     else reports.rowHistory.length = 0;
+    // The JSON is replaced first and the tables cannot stop it, so one report never shows another report's evidence.
+    showRows(data.rows, offset, history === 'reset');
     reports.selected = path;
     reports.rowsOffset = offset;
     reports.nextRows = data.next_offset;
     $('report-detail').hidden = false;
     $('report-metadata').innerHTML = reportMetadata(path, data.metadata);
-    $('report-rows').textContent = JSON.stringify(data.rows, null, 2);
     control('rows-prev').disabled = reports.rowHistory.length === 0;
     control('rows-next').disabled = !data.has_more;
     $('rows-page').textContent = rowsPageLabel(offset, data.next_offset, data.total);
@@ -101,9 +120,10 @@ async function compareReport() {
     && current === reports.selected && baseline === control('baseline-path').value
   ));
   await task.run(async () => {
-    const data = await command('report_compare', { baseline, current });
+    const data = await command<Json>('report_compare', { baseline, current });
     if (!task.current()) return;
-    $('comparison').hidden = false;
+    for (const id of ['comparison', 'comparison-summary', 'comparison-json']) $(id).hidden = false;
+    $('comparison-summary').innerHTML = comparisonSummary(data);
     $('comparison').textContent = JSON.stringify(data, null, 2);
     task.message('Comparison ready. Null values indicate unavailable evidence.');
   });

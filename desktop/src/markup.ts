@@ -7,11 +7,11 @@ const compact = (html: string) => html.replace(/>\s*\n\s*</g, '><').trim();
 const hostAttributes = { autocomplete: 'off', spellcheck: 'false', maxlength: '253' };
 const portAttributes = { min: '1', max: '65535', required: true } as const;
 
-// The lantern body is drawn in ink; only its flame carries the lamp colour.
+// The mark is a list of rows shaped like a lantern; only the lit row carries the lamp colour. Master: docs/brand/mark.svg.
 const logo = `
   <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
-    <path class="mark-body" d="M11 10h10l2 16H9l2-16Zm2 0V7a3 3 0 0 1 6 0v3M12 13h8M8 26h16"/>
-    <path class="mark-flame" d="M16 15.5c-3.4 3.4-2.6 6 0 6s3.4-2.6 0-6Z"/>
+    <path class="mark-row" d="M13 1h6v3h-6zM7 6h18v4H7zM7 22h18v3H7zM4 27h24v4H4z"/>
+    <path class="mark-lit" d="M9 12h14v8H9z"/>
   </svg>`;
 
 const header = `
@@ -206,7 +206,8 @@ const reportDetail = `
       <button id="rows-next" class="secondary compact">Next measurements</button>
       <span id="rows-page" class="page-label"></span>
     </div>
-    <pre id="report-rows" tabindex="0" role="region" aria-label="Report measurements"></pre>
+    <div id="report-tables"></div>
+    <details id="report-json"><summary>Measurements (JSON)</summary><pre id="report-rows" tabindex="0" role="region" aria-label="Report measurements"></pre></details>
     <h3>Compare and export</h3>
     <div class="two">
       ${field('baseline-path', 'Baseline report path')}
@@ -216,7 +217,8 @@ const reportDetail = `
       <button id="compare" class="secondary">Compare with baseline</button>
       <button id="export" class="secondary">Export JSON</button>
     </div>
-    <pre id="comparison" tabindex="0" role="region" aria-label="Comparison with baseline" hidden></pre>
+    <div id="comparison-summary" hidden></div>
+    <details id="comparison-json" hidden><summary>Comparison (JSON)</summary><pre id="comparison" tabindex="0" role="region" aria-label="Comparison with baseline" hidden></pre></details>
   </section>`;
 
 const reports = `

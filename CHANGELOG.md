@@ -5,6 +5,30 @@
 Entries that mention Pester, architecture tests, planner tests or files under
 `tests/` describe the private test suites.
 
+### Interface redesign ("Lit hop", 2026-12-24)
+
+Replaces "Logbook & Lamp".
+
+- New mark, wordmark and app icons. The mark is a list of rows shaped like a lantern
+  with one row lit; the SVG masters are in `docs/brand/`. The desktop icon, the planner
+  and the Windows Forms client now share one identity.
+- The macOS app bundle has an icon, and the Windows icon contains seven sizes from 16
+  to 256 pixels instead of one.
+- Reports show path hops, throughput tests and flat legacy records as tables. Missing
+  values say so, and the complete JSON stays one click away. The baseline comparison
+  has a table as well.
+- Content sits on solid rows instead of between rules, labels are in sentence case, and
+  only real sequences are numbered. Light and dark themes follow the system setting.
+- Amber marks only the Start action and an active run. A plan that changes Windows
+  starts in red, a read-only one in neutral ink.
+- Planner: workflows are a row of tabs above the form, the command stays in view beside
+  it, and phones show every workflow at once. Generated commands are unchanged. The page
+  has a preview image for shared links.
+- Windows Forms client: new colours and a window icon; the layout is unchanged.
+- Desktop DOM: all ids are kept. New are `report-tables`, `report-json`,
+  `comparison-summary` and `comparison-json`; `report-rows` and `comparison` now sit
+  inside collapsible sections.
+
 ### Correctness and reliability fixes (2026-12-23)
 
 Rust CLI and engines:

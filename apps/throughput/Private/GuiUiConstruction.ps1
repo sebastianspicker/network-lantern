@@ -2,11 +2,14 @@
 param()
 
 $colorWhite = [Drawing.Color]::White
-$colorCanvas = [Drawing.ColorTranslator]::FromHtml('#F4F7F6')
-$colorInk = [Drawing.ColorTranslator]::FromHtml('#17212B')
-$colorMuted = [Drawing.ColorTranslator]::FromHtml('#667085')
-$colorBorder = [Drawing.ColorTranslator]::FromHtml('#D0D8D5')
-$colorPrimary = [Drawing.ColorTranslator]::FromHtml('#147D6F')
+# The colours of desktop/src/tokens.css: ink for calm actions, amber only for sending traffic, red for deletion.
+$colorCanvas = [Drawing.ColorTranslator]::FromHtml('#EDF1F5')
+$colorInk = [Drawing.ColorTranslator]::FromHtml('#0B1626')
+$colorMuted = [Drawing.ColorTranslator]::FromHtml('#435060')
+$colorBorder = [Drawing.ColorTranslator]::FromHtml('#6D7B8B')
+$colorLamp = [Drawing.ColorTranslator]::FromHtml('#FFB020')
+$colorLampEdge = [Drawing.ColorTranslator]::FromHtml('#8F5A00')
+$colorAlert = [Drawing.ColorTranslator]::FromHtml('#B3231A')
 
 function New-GuiLabel {
   param([string]$Text, [string]$Name, [switch]$Muted, [switch]$Bold)
@@ -29,7 +32,7 @@ function Set-GuiInputStyle {
 }
 
 function Set-GuiButtonStyle {
-  param([Windows.Forms.Button]$Button, [ValidateSet('Primary', 'Secondary', 'Danger')][string]$Kind = 'Secondary')
+  param([Windows.Forms.Button]$Button, [ValidateSet('Primary', 'Secondary', 'Danger', 'Run')][string]$Kind = 'Secondary')
   $Button.AutoSize = $true
   $Button.AutoSizeMode = 'GrowAndShrink'
   $Button.Padding = [Windows.Forms.Padding]::new(12, 5, 12, 5)
@@ -37,18 +40,23 @@ function Set-GuiButtonStyle {
   $Button.FlatStyle = 'Flat'
   $Button.FlatAppearance.BorderSize = 1
   if ($Kind -eq 'Primary') {
-    $Button.BackColor = $colorPrimary
+    $Button.BackColor = $colorInk
     $Button.ForeColor = $colorWhite
-    $Button.FlatAppearance.BorderColor = [Drawing.ColorTranslator]::FromHtml('#0E5F55')
+    $Button.FlatAppearance.BorderColor = $colorInk
+  }
+  elseif ($Kind -eq 'Run') {
+    $Button.BackColor = $colorLamp
+    $Button.ForeColor = $colorInk
+    $Button.FlatAppearance.BorderColor = $colorLampEdge
   }
   elseif ($Kind -eq 'Danger') {
     $Button.BackColor = $colorWhite
-    $Button.ForeColor = [Drawing.ColorTranslator]::FromHtml('#B42318')
-    $Button.FlatAppearance.BorderColor = [Drawing.ColorTranslator]::FromHtml('#FDA29B')
+    $Button.ForeColor = $colorAlert
+    $Button.FlatAppearance.BorderColor = $colorAlert
   }
   else {
     $Button.BackColor = $colorWhite
-    $Button.ForeColor = [Drawing.ColorTranslator]::FromHtml('#0E5F55')
+    $Button.ForeColor = $colorInk
     $Button.FlatAppearance.BorderColor = $colorBorder
   }
 }
@@ -88,6 +96,8 @@ $form.AutoScaleMode = 'Dpi'
 $form.Font = [Drawing.Font]::new('Segoe UI', 9)
 $form.BackColor = $colorCanvas
 $form.ForeColor = $colorInk
+$iconPath = Join-Path $PSScriptRoot '../../../desktop/src-tauri/icons/icon.ico'
+if (Test-Path -LiteralPath $iconPath -PathType Leaf) { $form.Icon = [Drawing.Icon]::new((Convert-Path -LiteralPath $iconPath)) }
 
 $errorProvider = [Windows.Forms.ErrorProvider]::new()
 $errorProvider.BlinkStyle = 'NeverBlink'
@@ -247,7 +257,7 @@ $thresholdFlow.Controls.Add($numThresholdMaxLoss); $thresholdFlow.Controls.Add((
 $thresholdFlow.Controls.Add((New-GuiLabel '0 disables minimum; -1 disables maximums.' -Muted))
 $guardrailTable.Controls.Add($lblThresholds, 0, 1); $guardrailTable.Controls.Add($thresholdFlow, 1, 1); $guardrailTable.SetColumnSpan($thresholdFlow, 3)
 
-$grpPlanSummary = New-GuiGroup 'Plan preview'; $grpPlanSummary.BackColor = [Drawing.ColorTranslator]::FromHtml('#EFF7F5')
+$grpPlanSummary = New-GuiGroup 'Plan preview'; $grpPlanSummary.BackColor = $colorWhite
 $planTable = [Windows.Forms.TableLayoutPanel]::new(); $planTable.Dock = 'Fill'; $planTable.AutoSize = $true; $planTable.ColumnCount = 1
 $null = $planTable.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent', 100))
 $lblPlanHeadline = New-GuiLabel 'No plan preview yet' 'lblPlanHeadline' -Bold; $lblPlanHeadline.Font = [Drawing.Font]::new('Segoe UI Semibold', 10)
@@ -258,7 +268,7 @@ $actionTable = [Windows.Forms.TableLayoutPanel]::new(); $actionTable.Dock = 'Fil
 $null = $actionTable.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('AutoSize')); $null = $actionTable.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent', 100)); $null = $actionTable.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Absolute', 320))
 $actionButtons = [Windows.Forms.FlowLayoutPanel]::new(); $actionButtons.AutoSize = $true; $actionButtons.WrapContents = $false
 $btnWhatIf = [Windows.Forms.Button]::new(); $btnWhatIf.Name = 'btnWhatIf'; $btnWhatIf.Text = 'Preview plan'; $btnWhatIf.AccessibleName = 'Preview throughput test plan'; Set-GuiButtonStyle $btnWhatIf
-$btnRun = [Windows.Forms.Button]::new(); $btnRun.Name = 'btnRun'; $btnRun.Text = 'Run tests'; $btnRun.AccessibleName = 'Run throughput tests'; Set-GuiButtonStyle $btnRun Primary
+$btnRun = [Windows.Forms.Button]::new(); $btnRun.Name = 'btnRun'; $btnRun.Text = 'Run tests'; $btnRun.AccessibleName = 'Run throughput tests'; Set-GuiButtonStyle $btnRun Run
 $btnCancel = [Windows.Forms.Button]::new(); $btnCancel.Name = 'btnCancel'; $btnCancel.Text = 'Cancel'; $btnCancel.AccessibleName = 'Cancel the current throughput operation'; $btnCancel.Enabled = $false; Set-GuiButtonStyle $btnCancel Danger
 $actionButtons.Controls.Add($btnWhatIf); $actionButtons.Controls.Add($btnRun); $actionButtons.Controls.Add($btnCancel)
 $progressBar = [Windows.Forms.ProgressBar]::new(); $progressBar.Name = 'progressBar'; $progressBar.Dock = 'Fill'; $progressBar.Minimum = 0; $progressBar.Maximum = 100

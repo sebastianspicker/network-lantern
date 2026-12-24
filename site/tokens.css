@@ -1,8 +1,9 @@
 /*
- * Network Lantern design tokens: "Logbook & Lamp".
+ * Network Lantern design tokens: "Lit hop".
  * Shared verbatim by desktop/src/tokens.css and site/tokens.css; keep them identical.
- * Colour is consequence: ink and paper for everything calm, lamp amber only where the network will feel it,
- * alert red only where something is changed or removed.
+ * Everything the tool produces is a list of rows, so content sits on solid bars with small gaps, not between rules.
+ * Colour is consequence: lamp amber only where network traffic is sent, alert red only for changes, deletion and
+ * failure, ok green only for a verified result. Everything else is ink.
  */
 @font-face {
   font-family: "Atkinson Hyperlegible Next";
@@ -25,22 +26,19 @@
   /* Type */
   --font-ui: "Atkinson Hyperlegible Next", "Segoe UI", system-ui, sans-serif;
   --font-data: "Atkinson Hyperlegible Mono", ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
-  --text-2xs: 11px;
   --text-xs: 12px;
   --text-sm: 13px;
+  --text-base: 14px;
   --text-md: 15px;
-  --text-lg: 17px;
-  --text-2xl: 28px;
-  --text-3xl: 40px;
+  --text-lg: 18px;
+  --text-xl: 30px;
   --leading-tight: 1.15;
-  --leading-snug: 1.35;
+  --leading-snug: 1.4;
   --leading-body: 1.55;
-  --tracking-display: -0.02em;
-  --tracking-label: 0.08em;
   --weight-regular: 400;
   --weight-medium: 520;
   --weight-strong: 650;
-  --weight-display: 720;
+  --weight-display: 760;
 
   /* Space: 4px baseline */
   --space-1: 4px;
@@ -53,10 +51,10 @@
   --space-10: 40px;
   --space-12: 48px;
 
-  /* Shape: ruled, not rounded */
-  --radius-control: 2px;
-  --hairline: 1px;
-  --control-height: 38px;
+  /* Shape: the bars of the mark */
+  --radius: 3px;
+  --row-gap: 3px;
+  --control-height: 40px;
   --control-height-compact: 32px;
 
   /* Motion */
@@ -64,59 +62,56 @@
   --duration-breathe: 2400ms;
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
 
-  /* Colour roles, light: white surface, cool neutral greys, blue-black ink */
-  --paper: #ffffff;
-  --sheet: #f5f6f8;
-  --ink: #0d1117;
-  --ink-2: #4a515c;
-  --ink-3: #5f6773;
-  --rule: #e2e5e9;
-  --rule-strong: #b9bfc7;
-  --field: #7d8590;
-  --wash: #eef0f3;
-  --lamp: #efa531;
-  --lamp-edge: #9a6200;
-  --lamp-ink: #1d1404;
-  --lamp-text: #7d4b00;
-  --lamp-wash: #fff6e3;
-  --alert: #b42318;
-  --alert-wash: #fdeceb;
-  --ok: #1a6b58;
-  --slip: #0d1117;
-  --slip-text: #e8eaed;
-  --slip-muted: #a7adb5;
-  --slip-ok: #6cc4a9;
-  --focus: #0d1117;
-  --focus-on-dark: #f2ae45;
-  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%230d1117' stroke-width='1.5'/%3E%3C/svg%3E");
+  /* Colour roles, light */
+  --page: #ffffff;
+  --row: #edf1f5;
+  --row-strong: #dce3eb;
+  --ink: #0b1626;
+  --ink-2: #435060;
+  --ink-3: #556272;
+  --on-ink: #ffffff;
+  --on-ink-2: #b4c0cd;
+  --field: #6d7b8b;
+  --lamp: #ffb020;
+  --lamp-edge: #8f5a00;
+  --lamp-ink: #0b1626;
+  --alert: #b3231a;
+  --alert-fill: #b3231a;
+  --on-alert: #ffffff;
+  --ok: #17644f;
+  --slip: #0b1626;
+  --slip-text: #ffffff;
+  --slip-muted: #b4c0cd;
+  --slip-ok: #6fd0b0;
+  --focus: #0b1626;
+  --focus-on-dark: #ffffff;
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%230b1626' stroke-width='1.75'/%3E%3C/svg%3E");
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    /* Night shift: near-black neutral surfaces, cool light ink, the same lamp. */
-    --paper: #0d0f12;
-    --sheet: #15181c;
-    --ink: #e8eaed;
-    --ink-2: #a7adb5;
-    --ink-3: #8a919a;
-    --rule: #262a30;
-    --rule-strong: #3d434b;
-    --field: #69707a;
-    --wash: #1c2026;
-    --lamp: #f2ae45;
-    --lamp-edge: #f2ae45;
-    --lamp-ink: #1d1404;
-    --lamp-text: #f2ae45;
-    --lamp-wash: #2a2114;
-    --alert: #ff8f80;
-    --alert-wash: #2c1715;
-    --ok: #6cc4a9;
-    --slip: #07080a;
-    --slip-text: #e8eaed;
-    --slip-muted: #9aa1aa;
-    --slip-ok: #6cc4a9;
-    --focus: #f2ae45;
-    --focus-on-dark: #f2ae45;
-    --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23e8eaed' stroke-width='1.5'/%3E%3C/svg%3E");
+    --page: #0b1421;
+    --row: #162334;
+    --row-strong: #22334a;
+    --ink: #eaf0f6;
+    --ink-2: #b4c0cd;
+    --ink-3: #9aa8b8;
+    --on-ink: #0b1421;
+    --on-ink-2: #3f4c5c;
+    --field: #7b8b9d;
+    --lamp: #ffb020;
+    --lamp-edge: #ffb020;
+    --lamp-ink: #0b1626;
+    --alert: #ff9a8c;
+    --alert-fill: #f2604f;
+    --on-alert: #0b1421;
+    --ok: #6fd0b0;
+    --slip: #050b14;
+    --slip-text: #eaf0f6;
+    --slip-muted: #b4c0cd;
+    --slip-ok: #6fd0b0;
+    --focus: #eaf0f6;
+    --focus-on-dark: #eaf0f6;
+    --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23eaf0f6' stroke-width='1.75'/%3E%3C/svg%3E");
   }
 }
